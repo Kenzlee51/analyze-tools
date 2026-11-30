@@ -8,15 +8,15 @@ vks-fix.py — Расчёт ВКС и генерация Приложений 4-
     ├── unpacked/<PROJ>/origin_bin/  (исходный дистрибутив)
     └── results/<PROJ>/vks/
         ├── baseline_vks.json
-        ├── Приложение_4_фиксация_исходного.html
-        ├── Приложение_5_фиксация_конечного.html
+        ├── Приложение_4_фиксация_конечного.html
+        ├── Приложение_5_фиксация_исходного.html
         └── Приложение_6_сравнение.html
 
 Примеры:
     python3 scripts/vks-fix.py
     python3 scripts/vks-fix.py --project PROJ1 --project PROJ2
     python3 scripts/vks-fix.py --mode init --project PROJ1
-    python3 scripts/vks-fix.py --mode control --project PROJ1\n\nРежим all: Приложение 4 из origin_bin, Приложение 5 из временной копии\nс новыми временными метками, Приложение 6 — сравнение исходного и копии.\nРежим init фиксирует OLD, control сравнивает OLD с новой временной копией.
+    python3 scripts/vks-fix.py --mode control --project PROJ1\n\nРежим all: Приложение 5 (OLD) из origin_bin, Приложение 4 (NEW) из временной копии\nс новыми временными метками, Приложение 6 — сравнение исходного и копии.\nРежим init фиксирует OLD, control сравнивает OLD с новой временной копией.
 """
 
 import argparse
@@ -664,8 +664,8 @@ def process_project(project, mode, target, timestamp=None):
     out_dir = os.path.join(RESULTS_DIR, project, "vks")
     os.makedirs(out_dir, exist_ok=True)
     baseline_json = os.path.join(out_dir, "baseline_vks.json")
-    app4_path = os.path.join(out_dir, "Приложение_4_фиксация_исходного.html")
-    app5_path = os.path.join(out_dir, "Приложение_5_фиксация_конечного.html")
+    app4_path = os.path.join(out_dir, "Приложение_4_фиксация_конечного.html")
+    app5_path = os.path.join(out_dir, "Приложение_5_фиксация_исходного.html")
     app6_path = os.path.join(out_dir, "Приложение_6_сравнение.html")
     base_label = os.path.join(project, "origin_bin")
 
@@ -689,8 +689,8 @@ def process_project(project, mode, target, timestamp=None):
             return False
         save_baseline(baseline_json, project, baseline_objs)
         write_fix202_state_html(
-            app4_path, baseline_objs, base_label, "о фиксации исходного состояния")
-        print("  [OK] Приложение 4: {}".format(app4_path))
+            app5_path, baseline_objs, base_label, "о фиксации исходного состояния")
+        print("  [OK] Приложение 5: {}".format(app5_path))
         if mode == "init":
             return True
 
@@ -701,14 +701,14 @@ def process_project(project, mode, target, timestamp=None):
     current_objs = scan_fresh_copy(scan_root, timestamp=timestamp)
     print("  Файлов NEW: {}".format(len(current_objs)))
     write_fix202_state_html(
-        app5_path, current_objs, base_label, "о фиксации конечного состояния")
+        app4_path, current_objs, base_label, "о фиксации конечного состояния")
     diff_entries = compute_diff(baseline_objs, current_objs)
     write_fix202_control_html(app6_path, diff_entries, base_label)
     changed_dates = sum(
         1 for name, original in baseline_objs.items()
         if name in current_objs and original.get("m") != current_objs[name].get("m"))
     print("  [INFO] Файлов с изменившейся датой: {}".format(changed_dates))
-    print("  [OK] Приложение 5: {}".format(app5_path))
+    print("  [OK] Приложение 4: {}".format(app4_path))
     print("  [OK] Приложение 6: {}".format(app6_path))
     return True
 
@@ -725,12 +725,12 @@ def parse_report_date(value):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ВКС (ФИКС 2.0.2) — OLD из origin_bin, NEW из временной копии с новыми датами"
+        description="ВКС (ФИКС 2.0.2) — приложение 4: NEW, приложение 5: OLD, приложение 6: сравнение"
     )
     parser.add_argument("--project", action="append", default=None,
                         help="Имя проекта (можно указать несколько раз; по умолчанию все из unpacked/)")
     parser.add_argument("--mode", choices=["all", "init", "control"], default="all",
-                        help="all: 4+5+6; init: только 4 + baseline; control: 5+6 по baseline")
+                        help="all: 4+5+6; init: только 5 (OLD) + baseline; control: 4 (NEW) + 6 по baseline")
     parser.add_argument("--target", choices=["origin_bin", "bin"], default="origin_bin",
                         help="Источник: origin_bin (bin — старый псевдоним)")
     parser.add_argument("--all", dest="scan_all", action="store_true",
