@@ -69,6 +69,7 @@ import requests
 import shutil
 import random
 import string
+import time
 from datetime import datetime
 
 # =============================================================================
@@ -81,6 +82,14 @@ SONARQUBE_TOKEN   = "squ_2ea978eff3573e01550db66c6959968b8cd498b4"
 SONAR_SCANNER_BIN = "/usr/local/bin/sonar-scanner"
 SONAR_SCANNER_MEMORY = "-Xmx2048m -Xms512m"
 SYMLINK_BASE_DIR  = "/tmp/sq"
+
+# Таймауты и повторные попытки (секунды).
+API_CONNECT_TIMEOUT = 10
+API_READ_TIMEOUT = 120
+API_MAX_ATTEMPTS = 3
+API_RETRY_DELAY = 5
+SCANNER_TIMEOUT = 1800
+API_RETRY_HTTP_CODES = (408, 429, 500, 502, 503, 504)
 
 UNPACKED_DIR   = os.path.join(BASE_DIR, "unpacked")
 RESULTS_DIR    = os.path.join(BASE_DIR, "results")
@@ -256,76 +265,130 @@ def get_session():
     return session
 
 
+def api_request_once(method, endpoint, log, attempt, **kwargs):
+    """Одна попытка: ответ и признак временной ошибки; без автоповтора POST."""
+    started = time.monotonic()
+    log.info("API {} {}: attempt {}/{} (connect={}s, read={}s)".format(
+        method, endpoint, attempt, API_MAX_ATTEMPTS, API_CONNECT_TIMEOUT, API_READ_TIMEOUT))
+    try:
+        with get_session() as session:
+            response = session.request(
+                method, SONARQUBE_URL + endpoint,
+                timeout=(API_CONNECT_TIMEOUT, API_READ_TIMEOUT), **kwargs)
+        log.info("API {} {}: HTTP {} ({:.1f}s)".format(
+            method, endpoint, response.status_code, time.monotonic() - started))
+        return response, response.status_code in API_RETRY_HTTP_CODES
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+        log.warn("API {} {}: {} ({:.1f}s)".format(
+            method, endpoint, e, time.monotonic() - started))
+        return None, True
+    except requests.exceptions.RequestException as e:
+        log.error("API {} {}: {}".format(method, endpoint, e))
+        return None, False
+
+
+def api_retry_wait(log):
+    log.warn("Temporary API error; retry in {}s".format(API_RETRY_DELAY))
+    time.sleep(API_RETRY_DELAY)
+
+
+def api_get(endpoint, log, **kwargs):
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        response, retryable = api_request_once("GET", endpoint, log, attempt, **kwargs)
+        if response is not None and response.status_code == 200:
+            return response
+        if not retryable or attempt == API_MAX_ATTEMPTS:
+            if response is not None:
+                log.error("API GET {} failed: HTTP {} {}".format(
+                    endpoint, response.status_code, response.text[:200]))
+            return None
+        api_retry_wait(log)
+    return None
+
+
 def check_sonarqube_connection(log):
     log.info("Checking SonarQube connection: {}".format(SONARQUBE_URL))
-    try:
-        response = get_session().get(
-            "{}/api/server/version".format(SONARQUBE_URL), timeout=10)
-        if response.status_code == 200:
-            log.info("SonarQube available, version: {}".format(response.text.strip()))
-            return True
-        log.error("SonarQube returned HTTP {}: {}".format(
-            response.status_code, response.text[:200]))
+    response = api_get("/api/server/version", log)
+    if response is None:
+        log.error("Cannot verify SonarQube connection")
         return False
-    except requests.exceptions.ConnectionError:
-        log.error("Cannot connect to SonarQube at {}".format(SONARQUBE_URL))
-        return False
-    except requests.exceptions.Timeout:
-        log.error("Connection timeout to SonarQube")
-        return False
-    except Exception as e:
-        log.error("Unexpected error connecting to SonarQube: {}".format(e))
-        return False
+    log.info("SonarQube available, version: {}".format(response.text.strip()))
+    return True
 
 
 def project_exists_in_sq(project_key, log):
+    """True — найден; False — подтверждено отсутствие; None — неизвестно."""
+    response = api_get("/api/projects/search", log, params={"projects": project_key})
+    if response is None:
+        return None
     try:
-        response = get_session().get(
-            "{}/api/projects/search".format(SONARQUBE_URL),
-            params={"projects": project_key}, timeout=10)
-        if response.status_code == 200:
-            data = response.json()
-            return bool(data.get("components")) and any(
-                c["key"] == project_key for c in data["components"])
-        return False
-    except Exception as e:
-        log.warn("Error checking project existence: {}".format(e))
-        return False
+        components = response.json()["components"]
+        if not isinstance(components, list) or any(
+                not isinstance(c, dict) or not isinstance(c.get("key"), str)
+                for c in components):
+            raise ValueError("Invalid components list")
+        return any(c["key"] == project_key for c in components)
+    except (ValueError, KeyError, TypeError) as e:
+        log.error("Cannot determine project existence: invalid API response: {}".format(e))
+        return None
 
 
 def delete_project_from_sq(project_key, log):
     log.info("Deleting project from SonarQube: {}".format(project_key))
-    try:
-        response = get_session().post(
-            "{}/api/projects/delete".format(SONARQUBE_URL),
-            data={"project": project_key}, timeout=10)
-        if response.status_code == 204:
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        response, retryable = api_request_once(
+            "POST", "/api/projects/delete", log, attempt, data={"project": project_key})
+        if response is not None and response.status_code == 204:
             log.info("Project deleted: {}".format(project_key))
             return True
-        log.error("Failed to delete project {}: HTTP {} {}".format(
-            project_key, response.status_code, response.text[:200]))
-        return False
-    except Exception as e:
-        log.error("Error deleting project {}: {}".format(project_key, e))
-        return False
+        if not retryable:
+            if response is not None:
+                log.error("Failed to delete project {}: HTTP {} {}".format(
+                    project_key, response.status_code, response.text[:200]))
+            return False
+        # После неопределённого результата проверяем состояние до нового POST.
+        log.warn("Delete result uncertain; checking project {}".format(project_key))
+        exists = project_exists_in_sq(project_key, log)
+        if exists is False:
+            log.info("Project deletion confirmed: {}".format(project_key))
+            return True
+        if exists is None:
+            log.error("Cannot verify deletion; stopping to avoid unsafe retry")
+            return False
+        if attempt < API_MAX_ATTEMPTS:
+            api_retry_wait(log)
+    return False
 
 
 def create_project_in_sq(project_key, project_name, log):
     log.info("Creating project in SonarQube: {} ({})".format(project_key, project_name))
-    try:
-        response = get_session().post(
-            "{}/api/projects/create".format(SONARQUBE_URL),
-            data={"project": project_key, "name": project_name, "visibility": "private"},
-            timeout=10)
-        if response.status_code == 200:
+    uncertain = False
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        response, retryable = api_request_once(
+            "POST", "/api/projects/create", log, attempt,
+            data={"project": project_key, "name": project_name, "visibility": "private"})
+        if response is not None and response.status_code == 200:
             log.info("Project created: {}".format(project_key))
             return True
-        log.error("Failed to create project {}: HTTP {} {}".format(
-            project_key, response.status_code, response.text[:200]))
-        return False
-    except Exception as e:
-        log.error("Error creating project {}: {}".format(project_key, e))
-        return False
+        # После таймаута сервер мог создать проект; проверяем тот же ключ.
+        # 400/409 после неопределённой попытки могут означать дубликат ключа.
+        if retryable or (uncertain and response is not None and response.status_code in (400, 409)):
+            uncertain = True
+            log.warn("Create result uncertain; checking project {}".format(project_key))
+            exists = project_exists_in_sq(project_key, log)
+            if exists is True:
+                log.info("Project creation confirmed: {}".format(project_key))
+                return True
+            if exists is None:
+                log.error("Cannot verify creation; stopping to avoid unsafe retry")
+                return False
+        if not retryable or attempt == API_MAX_ATTEMPTS:
+            if response is not None:
+                log.error("Failed to create project {}: HTTP {} {}".format(
+                    project_key, response.status_code, response.text[:200]))
+            return False
+        api_retry_wait(log)
+    return False
 
 
 def make_project_key(project_name):
@@ -502,7 +565,7 @@ def _run_scanner_once(scan_path, config_file, log):
             cwd=scan_path,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=1800,
+            timeout=SCANNER_TIMEOUT,
             env=env,
         )
 
@@ -539,7 +602,7 @@ def _run_scanner_once(scan_path, config_file, log):
             return False, False
 
     except subprocess.TimeoutExpired:
-        log.error("sonar-scanner timed out (30 min)")
+        log.error("sonar-scanner timed out ({}s)".format(SCANNER_TIMEOUT))
         return False, False
     except OSError:
         log.error("sonar-scanner not found: {}".format(SONAR_SCANNER_BIN))
@@ -715,7 +778,17 @@ def process_project(project_name, db, args, log):
         else:
             log.info("Project has unknown status, will recreate")
 
-    if project_exists_in_sq(project_key, log):
+    exists = project_exists_in_sq(project_key, log)
+    if exists is None:
+        log.error("Cannot determine whether project exists; aborting before create/delete")
+        update_project_in_db(db, project_name, project_key, source_path,
+                              set(), set(), "failed", None,
+                              "Cannot verify project existence via SonarQube API")
+        save_projects_db(db)
+        log.set_project_log(None)
+        return False
+
+    if exists:
         if not delete_project_from_sq(project_key, log):
             log.error("Cannot delete existing project, aborting")
             update_project_in_db(db, project_name, project_key, source_path,
@@ -765,12 +838,30 @@ def process_project(project_name, db, args, log):
 # ОСНОВНОЙ ЦИКЛ
 # =============================================================================
 def main():
-    parser = argparse.ArgumentParser(description='SonarQube analysis script')
-    parser.add_argument('--single-project', metavar='NAME', help='Analyze only one project')
+    parser = argparse.ArgumentParser(
+        description="Анализ исходных текстов через SonarQube.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=("ВХОД: unpacked/PROJ/src/, results/PROJ/ext/extensions_src.json.\n"
+                "РЕЗУЛЬТАТ: SQ/sq-projects.json, SQ/configs/PROJ/, logs/SQ-analyze/.\n"
+                "ЗАВИСИМОСТИ: Python 3, requests, sonar-scanner, сервер SonarQube.\n\n"
+                "ПРИМЕРЫ:\n"
+                "  ./sq-analyze.py --single-project PROJ\n"
+                "  ./sq-analyze.py --reuse-success\n\n"
+                "НАСТРОЙКИ В НАЧАЛЕ СКРИПТА:\n"
+                "  API_CONNECT_TIMEOUT = {} с; API_READ_TIMEOUT = {} с\n"
+                "  API_MAX_ATTEMPTS = {}; API_RETRY_DELAY = {} с\n"
+                "  SCANNER_TIMEOUT = {} с\n"
+                "  При временной ошибке API запрос повторяется. Результат POST\n"
+                "  проверяется перед повтором; ключ проекта не меняется.\n"
+                "  Без --single-project анализируются все проекты.").format(
+                    API_CONNECT_TIMEOUT, API_READ_TIMEOUT, API_MAX_ATTEMPTS,
+                    API_RETRY_DELAY, SCANNER_TIMEOUT),
+    )
+    parser.add_argument('--single-project', metavar='NAME', help='Анализировать только указанный проект')
     parser.add_argument('--reuse-success', action='store_true',
-                        help='Skip projects with status=success in DB')
+                        help='Пропустить проекты со статусом success в БД')
     parser.add_argument('--clean-configs', action='store_true',
-                        help='Delete sonar-project.properties after analysis')
+                        help='Удалить sonar-project.properties после анализа')
     args = parser.parse_args()
 
     os.makedirs(LOG_DIR, exist_ok=True)
@@ -798,6 +889,8 @@ def main():
     log.info("SONAR_SCANNER_MEMORY: {}".format(SONAR_SCANNER_MEMORY))
     log.info("SYMLINK_BASE_DIR: {}".format(SYMLINK_BASE_DIR))
     log.info("DEPTH_EXCLUSIONS: {}".format(DEPTH_EXCLUSIONS))
+    log.info("API: connect={}s, read={}s, attempts={}, retry delay={}s; scanner={}s".format(
+        API_CONNECT_TIMEOUT, API_READ_TIMEOUT, API_MAX_ATTEMPTS, API_RETRY_DELAY, SCANNER_TIMEOUT))
 
     if not check_sonarqube_connection(log):
         log.error("Cannot connect to SonarQube. Aborting.")
