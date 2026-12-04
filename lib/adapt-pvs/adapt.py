@@ -57,6 +57,32 @@ KEIL_FUNC_EXT_RE = re.compile(
 # (обёртка pvs-adapt.py всегда передаёт симлинк src)
 PATCHED_ROOT = 'src_keil_patched'
 
+# Подкаталоги установки Keil (и fake_includes/keil_copied) с заголовками
+# компилятора — для каждого профиля свои. Профиль keil (ARM) не менялся.
+KEIL_INCLUDE_SUBDIRS = {
+    'keil': [
+        'ARM/ARMCC/include',
+        'ARM/Pack/ARM/CMSIS/4.2.0/CMSIS/Include',
+        'ARM/Pack/ARM/CMSIS/4.2.0/Device/ARM/ARMCM3/Include'
+    ],
+    KEIL_C166: [
+        'C166/INC',
+        'C51/INC',
+    ],
+}
+
+# Пороги (в процентах) для использования готового compile_commands.json
+# вместо сгенерированного. Используется готовый, только если выполнены
+# все три; иначе — свой. Переопределяются ключами командной строки.
+# Пригодность: доля записей готовой базы, у которых на этой машине
+# существуют directory и file.
+CC_MIN_USABLE_PCT = 80.0
+# Полнота: доля исходников из нашей (эталонной) базы, которые есть
+# в готовой базе.
+CC_MIN_COVERAGE_PCT = 80.0
+# Фактический охват = пригодность × полнота / 100.
+CC_MIN_EFFECTIVE_PCT = 80.0
+
 # Макросы, которые имеют смысл только для C++
 # и не должны попадать в -D для .c файлов
 CPP_ONLY_MACROS = {'__cplusplus'}
@@ -404,10 +430,11 @@ def usable_entries(entries):
     return usable
 
 
-def load_existing_compile_db(root, explicit=None):
-    """Ищет готовый compile_commands.json (CMake, bear и т.п.)
-    и возвращает его записи, если они применимы на этой машине
-    (файлы и каталоги существуют). Иначе None."""
+def load_existing_compile_dbs(root, explicit=None):
+    """Ищет готовые compile_commands.json (CMake, bear и т.п.) в <root>
+    и <root>/build (или по явному пути). Возвращает список
+    (путь, записи) для читаемых непустых баз; оценка — в
+    choose_compile_db."""
     if explicit:
         candidates = [Path(explicit)]
     else:
@@ -415,6 +442,7 @@ def load_existing_compile_db(root, explicit=None):
             Path(root) / 'compile_commands.json',
             Path(root) / 'build' / 'compile_commands.json',
         ]
+    found = []
     for cand in candidates:
         if not cand.is_file():
             if explicit:
@@ -429,15 +457,95 @@ def load_existing_compile_db(root, explicit=None):
         if not isinstance(entries, list) or not entries:
             print("WARNING: {} пуст или имеет неверный формат.".format(cand))
             continue
-        usable = usable_entries(entries)
-        if len(usable) * 2 >= len(entries):
-            print("Using existing compilation database: {} "
-                  "({} of {} entries usable).".format(
-                      cand, len(usable), len(entries)))
-            return usable
-        print("WARNING: {}: применимо только {} из {} записей "
-              "(пути с другой машины?), генерируем compile_commands.json "
-              "сами.".format(cand, len(usable), len(entries)))
+        found.append((cand, entries))
+    return found
+
+
+def _path_key(path, base):
+    """Путь файла относительно корня проекта — ключ для сравнения
+    готовой базы с нашей. None, если файл вне корня."""
+    try:
+        rel = os.path.relpath(os.path.realpath(path), base)
+    except ValueError:  # другой диск в Windows
+        return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return None
+    return os.path.normcase(rel)
+
+
+def entry_path(entry):
+    d = entry.get('directory', '') if isinstance(entry, dict) else ''
+    f = entry.get('file', '') if isinstance(entry, dict) else ''
+    if not f:
+        return None
+    return f if os.path.isabs(f) else os.path.join(d, f)
+
+
+def evaluate_compile_db(entries, reference_files, source_root_real,
+                        reference_root_real):
+    """Метрики готовой базы относительно нашей (эталонной).
+    reference_files — исходники из нашей базы (пути относительно
+    reference_root_real); записи готовой базы сопоставляются
+    по пути относительно source_root_real (исходный корень проекта,
+    до правки копии для Keil C166)."""
+    usable = usable_entries(entries)
+    reference = {_path_key(f, reference_root_real) for f in reference_files}
+    reference.discard(None)
+    listed = set()
+    for e in entries:
+        p = entry_path(e)
+        if p:
+            key = _path_key(p, source_root_real)
+            if key is not None:
+                listed.add(key)
+    covered = reference & listed
+    usable_pct = 100.0 * len(usable) / len(entries)
+    coverage_pct = (100.0 * len(covered) / len(reference)
+                    if reference else 0.0)
+    return {
+        'usable': usable,
+        'total': len(entries),
+        'usable_count': len(usable),
+        'reference_count': len(reference),
+        'covered_count': len(covered),
+        'extra_count': len(listed - reference),
+        'usable_pct': usable_pct,
+        'coverage_pct': coverage_pct,
+        'effective_pct': usable_pct * coverage_pct / 100.0,
+    }
+
+
+def choose_compile_db(candidates, reference_files, source_root_real,
+                      reference_root_real, thresholds):
+    """Возвращает записи готовой базы, если она проходит все три порога,
+    иначе None. Метрики и причину выбора пишет в лог."""
+    min_usable, min_coverage, min_effective = thresholds
+    for cand, entries in candidates:
+        m = evaluate_compile_db(entries, reference_files, source_root_real,
+                                reference_root_real)
+        print("Existing compilation database {}:".format(cand))
+        print("  пригодность: {:.1f}% ({} из {} записей; порог {:.1f}%)"
+              .format(m['usable_pct'], m['usable_count'], m['total'],
+                      min_usable))
+        print("  полнота: {:.1f}% ({} из {} исходников нашей базы; "
+              "порог {:.1f}%; ещё {} файлов только в готовой базе)".format(
+                  m['coverage_pct'], m['covered_count'],
+                  m['reference_count'], min_coverage, m['extra_count']))
+        print("  фактический охват: {:.1f}% (пригодность × полнота / 100; "
+              "порог {:.1f}%)".format(m['effective_pct'], min_effective))
+        failed = []
+        if m['usable_pct'] < min_usable:
+            failed.append('пригодность')
+        if m['coverage_pct'] < min_coverage:
+            failed.append('полнота')
+        if m['effective_pct'] < min_effective:
+            failed.append('фактический охват')
+        if not failed:
+            print("Выбрана готовая база {}: все пороги выполнены.".format(
+                cand))
+            return m['usable']
+        print("Готовая база {} отклонена: ниже порога — {}.".format(
+            cand, ', '.join(failed)))
     return None
 
 
@@ -480,13 +588,79 @@ def writable_root(root):
         real = os.path.realpath(root)
         os.unlink(root)
         shutil.copytree(real, root, symlinks=True)
+        materialize_symlinks(root)
         return root
     if os.path.exists(PATCHED_ROOT):
         shutil.rmtree(PATCHED_ROOT)
     shutil.copytree(root, PATCHED_ROOT, symlinks=True)
+    materialize_symlinks(PATCHED_ROOT)
     print("NOTE: исходники скопированы в {} для правки, "
           "пути в отчёте будут указывать туда.".format(PATCHED_ROOT))
     return PATCHED_ROOT
+
+
+# Ограничение на число проходов materialize_symlinks: каталог-симлинк
+# может содержать новые симлинки, но не бесконечно
+_MAX_SYMLINK_PASSES = 20
+
+
+def _find_symlinks(root):
+    links = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p):
+                links.append(p)
+    return links
+
+
+def materialize_symlinks(root):
+    """Заменяет все симлинки в копии исходников обычными файлами и
+    каталогами (копиями цели), чтобы правка копии не могла через ссылку
+    изменить оригиналы или файлы вне проекта. Битые ссылки и ссылки
+    на каталог-предок (цикл) удаляются. Каждое действие пишется в лог."""
+    root_real = os.path.realpath(root)
+    replaced = removed = outside = 0
+    for _ in range(_MAX_SYMLINK_PASSES):
+        links = _find_symlinks(root)
+        if not links:
+            break
+        for link in links:
+            target = os.path.realpath(link)
+            in_root = (target == root_real
+                       or target.startswith(root_real + os.sep))
+            os.unlink(link)
+            if not os.path.exists(target):
+                print("WARNING: битая ссылка {} удалена.".format(link))
+                removed += 1
+                continue
+            link_real = os.path.realpath(os.path.dirname(link))
+            if os.path.isdir(target) and (
+                    link_real == target
+                    or link_real.startswith(target + os.sep)):
+                print("WARNING: ссылка {} -> {} указывает на каталог-предок "
+                      "(цикл), удалена.".format(link, target))
+                removed += 1
+                continue
+            if not in_root:
+                print("WARNING: ссылка {} указывает за пределы проекта "
+                      "({}); заменена копией, оригинал не изменится."
+                      .format(link, target))
+                outside += 1
+            if os.path.isdir(target):
+                shutil.copytree(target, link, symlinks=True)
+            else:
+                shutil.copy2(target, link)
+            replaced += 1
+    leftover = _find_symlinks(root)
+    for link in leftover:
+        os.unlink(link)
+        print("WARNING: ссылка {} удалена (превышено число проходов "
+              "разворачивания).".format(link))
+    if replaced or removed or leftover:
+        print("Symlinks in source copy: {} replaced with copies "
+              "({} outside project), {} removed.".format(
+                  replaced, outside, removed + len(leftover)))
 
 
 def _blank_keil_ext(match):
@@ -501,6 +675,11 @@ def patch_keil_function_headers(root):
     files = 0
     total = 0
     for f in iter_files(root, SOURCE_SUFFIXES + HEADER_SUFFIXES):
+        # Дополнительная страховка: через симлинк не пишем никогда
+        # (writable_root уже заменил их копиями)
+        if f.is_symlink():
+            print("WARNING: пропущен симлинк {}.".format(f))
+            continue
         with open(f, 'rb') as fp:
             text = fp.read().decode('latin-1')
         new_text, count = KEIL_FUNC_EXT_RE.subn(_blank_keil_ext, text)
@@ -522,7 +701,10 @@ def apply_keil_c166(project_root):
     return project_root
 
 
-def detect_keil_paths():
+def detect_keil_paths(compiler='keil'):
+    """Каталоги заголовков Keil для профиля compiler (keil — ARM,
+    keil_c166 — C166/C51): сначала установленный Keil, затем
+    fake_includes/keil_copied."""
     possible_roots = [
         '/usr/Keil',
         '/opt/Keil',
@@ -531,11 +713,7 @@ def detect_keil_paths():
         '/mnt/e/Keil',
         '/mnt/f/Keil'
     ]
-    include_subdirs = [
-        'ARM/ARMCC/include',
-        'ARM/Pack/ARM/CMSIS/4.2.0/CMSIS/Include',
-        'ARM/Pack/ARM/CMSIS/4.2.0/Device/ARM/ARMCM3/Include'
-    ]
+    include_subdirs = KEIL_INCLUDE_SUBDIRS[compiler]
     found_paths = []
     for root in possible_roots:
         if os.path.isdir(root):
@@ -640,6 +818,18 @@ def parse_args():
         help='Не использовать готовый compile_commands.json, '
              'всегда генерировать')
     parser.add_argument(
+        '--cc-min-usable', type=float, default=CC_MIN_USABLE_PCT,
+        help='Порог пригодности записей готового compile_commands.json, '
+             '%% (по умолчанию %(default)s)')
+    parser.add_argument(
+        '--cc-min-coverage', type=float, default=CC_MIN_COVERAGE_PCT,
+        help='Порог полноты охвата исходников готовым '
+             'compile_commands.json, %% (по умолчанию %(default)s)')
+    parser.add_argument(
+        '--cc-min-effective', type=float, default=CC_MIN_EFFECTIVE_PCT,
+        help='Порог фактического охвата (пригодность × полнота / 100), '
+             '%% (по умолчанию %(default)s)')
+    parser.add_argument(
         '--no-hints', action='store_true',
         help='Не печатать подсказки по ручному запуску PVS-Studio '
              '(используется обёрткой pvs-adapt.py)')
@@ -665,8 +855,8 @@ def report_no_sources(project_root):
 def collect_include_dirs(compiler, project_root, extra_include_paths):
     include_dirs = list(extra_include_paths)
 
-    if compiler == 'keil':
-        keil_paths = detect_keil_paths()
+    if compiler in KEIL_INCLUDE_SUBDIRS:
+        keil_paths = detect_keil_paths(compiler)
         include_dirs = keil_paths + include_dirs
 
     local_includes = [str(p) for p in Path(project_root).rglob('*')
@@ -696,17 +886,13 @@ def main():
 
     project_root = args.root
 
+    # Готовые базы читаем до правки исходников (Keil C166 заменяет
+    # симлинк src копией); их записи сопоставляются с исходным корнем.
+    existing_dbs = []
+    source_root_real = os.path.realpath(project_root)
     if not args.no_existing_cc:
-        existing = load_existing_compile_db(project_root,
-                                            args.compile_commands)
-        if existing is not None:
-            with open('compile_commands.json', 'w') as f:
-                json.dump(existing, f, indent=2)
-            print("Wrote compile_commands.json with {} entries "
-                  "from existing database.".format(len(existing)))
-            if not args.no_hints:
-                print_next_steps()
-            return
+        existing_dbs = load_existing_compile_dbs(project_root,
+                                                 args.compile_commands)
 
     sources = [str(p) for p in iter_files(project_root, SOURCE_SUFFIXES)]
     if not sources:
@@ -779,6 +965,30 @@ def main():
                                          forced_dir=forced_dir,
                                          legacy=args.legacy_defines,
                                          c_flags=config.get('c_flags', []))
+
+    # Наша база — эталон для оценки полноты готовой
+    if existing_dbs:
+        existing = choose_compile_db(
+            existing_dbs, sources, source_root_real,
+            os.path.realpath(project_root),
+            (args.cc_min_usable, args.cc_min_coverage,
+             args.cc_min_effective))
+        if existing is not None:
+            with open('compile_commands.json', 'w') as f:
+                json.dump(existing, f, indent=2)
+            print("Wrote compile_commands.json with {} entries "
+                  "from existing database.".format(len(existing)))
+            if not args.no_hints:
+                print_next_steps()
+            return
+        print("Используется сгенерированная база.")
+    elif args.no_existing_cc:
+        print("Готовая база не используется (--no-existing-cc), "
+              "используется сгенерированная.")
+    else:
+        print("Готовый compile_commands.json не найден, "
+              "используется сгенерированная база.")
+
     with open('compile_commands.json', 'w') as f:
         json.dump(commands, f, indent=2)
     print("Generated compile_commands.json with {} macros.".format(
