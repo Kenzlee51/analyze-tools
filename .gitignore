@@ -1,6 +1,0 @@
-# Лицензия PVS-Studio — не коммитить
-lib/adapt-pvs/pvs.lic
-# Локальные пути к инструментам PVS-Studio
-lib/adapt-pvs/tools.json
-# Временные папки проектов
-lib/adapt-pvs/work-tmp/
