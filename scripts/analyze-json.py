@@ -1036,6 +1036,8 @@ def load_buildography_data(paths):
         _scrub_zero_hashes(data)
         before = len(hashes)
         component_commands = data.get('component_commands', [])
+        for _c in component_commands:
+            _c['_src_file'] = path
         raw_cmds.extend(component_commands)
         for cmd in component_commands:
             deps = cmd.get('dependencies', {})
@@ -1074,6 +1076,32 @@ _COMPILER_FRONTENDS = {'cc1', 'cc1plus'}
 # Обёртки которые тоже могут иметь исходник на входе и .o в аргументах
 _COMPILER_WRAPPERS  = {'gcc', 'g++', 'cc', 'c++'}
 _ASSEMBLER_TOOLS    = {'as'}
+_PROCESS_WRAPPERS   = {'svace-runner'}
+
+
+def _build_effective_parent_map(cmds, default_file=None):
+    by_key = {}
+    for cmd in cmds:
+        cid = cmd.get('id')
+        if cid is not None:
+            sf = cmd.get('_src_file', default_file)
+            cl = cmd.get('command') or []
+            tool = os.path.basename(str(cl[0])) if cl else ''
+            by_key[(sf, cid)] = ((sf, cmd.get('parent_id')), tool)
+
+    def _resolve(key):
+        seen = set()
+        cur = key
+        while cur[1] is not None and cur not in seen and cur in by_key:
+            seen.add(cur)
+            p_key, p_tool = by_key[cur]
+            if p_tool in _PROCESS_WRAPPERS:
+                cur = p_key
+            else:
+                break
+        return cur
+
+    return {k: _resolve(p_key) for k, (p_key, _) in by_key.items()}
 
 
 def link_compiler_to_assembler(raw_cmds):
@@ -1098,7 +1126,8 @@ def link_compiler_to_assembler(raw_cmds):
 
     Модифицирует raw_cmds на месте. Возвращает количество связанных пар.
     """
-    # Индекс: parent_id -> список output .o (path, hash) от команд 'as'
+    # Индекс: (file, eff_parent_id) -> список output .o (path, hash) от команд 'as'
+    eff_parent = _build_effective_parent_map(raw_cmds)
     parent_to_as_output = {}
     for cmd in raw_cmds:
         cl = cmd.get('command', [])
@@ -1107,8 +1136,8 @@ def link_compiler_to_assembler(raw_cmds):
         tool = os.path.basename(str(cl[0]))
         if tool not in _ASSEMBLER_TOOLS:
             continue
-        pid = cmd.get('parent_id')
-        if pid is None:
+        pid = eff_parent.get((cmd.get('_src_file'), cmd.get('id')))
+        if not pid or pid[1] is None:
             continue
         outputs = cmd.get('output', {})
         items = outputs.items() if isinstance(outputs, dict) else \
@@ -1138,8 +1167,8 @@ def link_compiler_to_assembler(raw_cmds):
         if has_output:
             continue
 
-        pid = cmd.get('parent_id')
-        if pid is None:
+        pid = eff_parent.get((cmd.get('_src_file'), cmd.get('id')))
+        if not pid or pid[1] is None:
             continue
 
         # Находим брата 'as' с тем же parent_id
@@ -3496,7 +3525,9 @@ def collect_producers(buildography_files, target_hashes,
         with open(file_path, 'rb') as f:
             data = _json_loads(f.read())
             _scrub_zero_hashes(data)
-        for cmd in data.get('component_commands', []):
+        cmds = data.get('component_commands', [])
+        eff_parent = _build_effective_parent_map(cmds, default_file=file_path)
+        for cmd in cmds:
             hits = {}
             for p, h in _iter_cmd_pairs(cmd.get('output', {})):
                 if h and h in targets:
@@ -3555,7 +3586,7 @@ def collect_producers(buildography_files, target_hashes,
                     'operation': operation,
                     'detail':    detail,
                     'cmd_id':    cmd.get('id'),
-                    'parent_id': cmd.get('parent_id'),
+                    'parent_id': eff_parent.get((file_path, cmd.get('id')), (file_path, cmd.get('parent_id'))),
                     'argv':      argv_short,
                     'out_paths': out_paths,
                     'deps':      deps,
@@ -3616,10 +3647,16 @@ def _fill_sibling_deps(buildography_files, producers, max_deps):
         with open(file_path, 'rb') as f:
             data = _json_loads(f.read())
             _scrub_zero_hashes(data)
-        for cmd in data.get('component_commands', []):
-            pid = cmd.get('parent_id')
+        cmds = data.get('component_commands', [])
+        eff_parent = _build_effective_parent_map(cmds, default_file=file_path)
+        for cmd in cmds:
+            cl = cmd.get('command') or []
+            if cl and os.path.basename(str(cl[0])) in _PROCESS_WRAPPERS:
+                continue
             cid = cmd.get('id')
-            key = pid if pid in need else (cid if cid in need else None)
+            k_pid = eff_parent.get((file_path, cid), (file_path, cmd.get('parent_id')))
+            k_cid = (file_path, cid)
+            key = k_pid if k_pid in need else (k_cid if k_cid in need else None)
             if key is None:
                 continue
             bucket = sib.setdefault(key, [])
