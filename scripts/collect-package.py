@@ -6,7 +6,9 @@ collect-package.py — Сборка комплекта Приложений 1-6 
   Приложение 1 — results/<PROJ>/checksums/bin/<PROJ>_<алгоритм>.txt
   Приложение 2 — results/<PROJ>/checksums/src/<PROJ>_<алгоритм>.txt
   (поддерживаются старые файлы checksums/<PROJ>_{bin,src}_*.txt)
-  Приложение 3 — results/<PROJ>/akvs/ (или results/summary/akvs/<PROJ>/)
+  Приложение 3 — results/<PROJ>/akvs/ (или results/summary/akvs/<PROJ>/);
+                 происхождение отчёта (по akvs.run.json) отражается пометкой
+                 в строке статуса, включение в комплект не блокируется
   Приложение 4 — results/<PROJ>/vks/Приложение_4_фиксация_конечного.html
   Приложение 5 — results/<PROJ>/vks/Приложение_5_фиксация_исходного.html
   Приложение 6 — results/<PROJ>/vks/Приложение_6_*.html
@@ -27,6 +29,7 @@ collect-package.py — Сборка комплекта Приложений 1-6 
 
 import argparse
 import glob
+import json
 import os
 import shutil
 import sys
@@ -91,6 +94,31 @@ def copy_tree_fresh(src_dir, dst_dir):
     shutil.copytree(src_dir, dst_dir)
 
 
+def akvs_manifest_status(report_dir):
+    """Происхождение отчёта АК-ВС по манифесту akvs.run.json (sibling-файл).
+
+    Манифест пишет akvs-analyze.py. Используется только для информационной
+    пометки в строке статуса — на включение отчёта в комплект не влияет.
+    Возвращает (state, detail):
+      "real"      — трасса реальная (trace.type == "file");
+      "synthetic" — трасса сгенерирована (тестовый прогон без сборки);
+      "rejected"  — манифеста нет или он не читается (detail — причина).
+    """
+    mpath = report_dir + ".run.json"
+    if not os.path.isfile(mpath):
+        return "rejected", "нет манифеста {}".format(os.path.basename(mpath))
+    try:
+        with open(mpath, encoding="utf-8-sig") as f:
+            manifest = json.load(f)
+    except Exception as e:
+        return "rejected", "манифест не читается: {}".format(e)
+    trace = manifest.get("trace") or {}
+    if trace.get("type") == "file":
+        return "real", ""
+    return "synthetic", "сгенерированная трасса (trace.type={!r})".format(
+        trace.get("type"))
+
+
 def zip_dir(src_dir, zip_path):
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for dirpath, _, filenames in os.walk(src_dir):
@@ -129,8 +157,15 @@ def collect_project(project, make_zip=False):
     akvs_src = os.path.join(proj_res, "akvs")
     if not os.path.isdir(akvs_src):
         akvs_src = os.path.join(RESULTS_DIR, "summary", "akvs", project)
+    akvs_note = ""
     if os.path.isdir(akvs_src) and os.listdir(akvs_src):
         copy_tree_fresh(akvs_src, os.path.join(pkg_dir, APPENDIX_DIRS[3]))
+        # Происхождение отчёта — только пометка в статусе, включение не блокируется
+        state, _detail = akvs_manifest_status(akvs_src)
+        if state == "synthetic":
+            akvs_note = " [АК-ВС: трасса сгенерирована — тестовый прогон]"
+        elif state == "rejected":
+            akvs_note = " [АК-ВС: происхождение не подтверждено]"
     else:
         missing.append(APPENDIX_DIRS[3])
 
@@ -152,7 +187,7 @@ def collect_project(project, make_zip=False):
         zip_dir(pkg_dir, zpath)
 
     status = "OK (полный комплект)" if not missing else "НЕПОЛНЫЙ (нет: {})".format(", ".join(missing))
-    print("  [{:<20}] {}".format(project, status))
+    print("  [{:<20}] {}{}".format(project, status, akvs_note))
     return len(missing) == 0
 
 

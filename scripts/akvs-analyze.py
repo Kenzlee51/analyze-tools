@@ -9,13 +9,17 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
     полный конвейер АК-ВС для проектов из unpacked/PROJ/src:
 
         analyze static   -> скачивание data
-            -> dyn.py     (генерация trace.log из результатов статики)
+            -> akvs-trace.py (генерация trace.log из результатов статики;
+                              либо реальная трасса из файла, см. --trace)
         analyze dynamic  -> скачивание html + data
-            -> end.py     (причёсывание отчёта)
         project delete    (проект на сервере удаляется ВСЕГДА)
 
-    Итоговый распакованный отчёт с правками end.py кладётся в
-    results/PROJ/akvs/.
+    Итоговый распакованный отчёт кладётся в results/PROJ/akvs/ БЕЗ правок —
+    его считает сервер по загруженной трассе. Рядом пишется манифест
+    происхождения results/PROJ/akvs.run.json: откуда взялась трасса
+    (сгенерирована — с каким seed и покрытием, или подана файлом).
+    collect-package.py копирует отчёт в комплект как есть; происхождение
+    трассы отражается только пометкой в строке статуса.
 
     Если проект падает на каком-то шаге — с сервера скачивается лог
     (project + лог упавшей стадии) в logs/akvs/PROJ/serverlog/, ошибка
@@ -42,16 +46,27 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
     --java-bin PATH       Путь/имя java (по умолчанию $JAVA_BIN или "java")
     --jar PATH            Путь к akvs-rest-client.jar
                           (по умолчанию lib/akvs/akvs-rest-client.jar)
-    --keep-raw            Не удалять сырые выгрузки и рабочие файлы проекта
+    Источник трассы — ровно один из двух флагов (иначе код 2 до статики):
+    --trace FILE          Реальная трасса динамического этапа (trace.log).
+                          Только с одним --project.
+    --synthetic           Сгенерировать трассу из статики (scripts/akvs-trace.py)
+                          — тестовый прогон без сборки изделия.
+
+    Параметры генерации (только с --synthetic): --seed (по умолчанию 42;
+    random или -1 — случайный на запуск, фактический пишется в манифест),
+    --coverage-functions, --coverage-branches, --runs, --max-depth, ...
+    — полный список и умолчания в --help; задаёт их trace_gen.GenConfig.
+
+    --keep-raw           Не удалять сырые выгрузки и рабочие файлы проекта
                           (по умолчанию они чистятся после каждого проекта)
     -h, --help            Показать справку
 
 ПРИМЕРЫ:
-    python3 scripts/akvs-analyze.py
-    python3 scripts/akvs-analyze.py --project my-project
-    python3 scripts/akvs-analyze.py --project a --project b --keep-raw
-    python3 scripts/akvs-analyze.py --server 10.0.0.5 --port 11000
-    python3 scripts/akvs-analyze.py --login user --password secret
+    python3 scripts/akvs-analyze.py --synthetic
+    python3 scripts/akvs-analyze.py --project my-project --trace trace.log
+    python3 scripts/akvs-analyze.py --synthetic --project a --project b --keep-raw
+    python3 scripts/akvs-analyze.py --synthetic --seed random --max-depth 16
+    python3 scripts/akvs-analyze.py --synthetic --server 10.0.0.5 --port 11000
 
 ОЖИДАЕМАЯ СТРУКТУРА (скрипт лежит в scripts/, запускается оттуда же):
     analyze-tools/
@@ -60,9 +75,9 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
     ├── lib/
     │   └── akvs/                     ← бинари АК-ВС (НАСТРАИВАЕТСЯ, см. LIB)
     │       ├── akvs-rest-client.jar
-    │       ├── dyn.py
-    │       ├── end.py
-    │       └── dictionary.txt
+    │       └── trace_gen.py          ← генератор трассы: отсюда берётся
+    │                                    GenConfig (флаги, проверка), сама
+    │                                    генерация — через scripts/akvs-trace.py
     ├── unpacked/
     │   └── PROJ/
     │       └── src/                  ← анализируемые исходники
@@ -83,15 +98,17 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
                 └── serverlog/        ← логи с сервера при ошибке
 
 ЗАВИСИМОСТИ:
-    Python 3.5+ (совместимо с Astra Linux 1.6), java (для .jar рекомендуется
-    Java 8). dyn.py / end.py / dictionary.txt берутся из lib/akvs/ как есть.
+    Python 3.12+, java (для .jar рекомендуется
+    Java 8). Генератор трассы: lib/akvs/trace_gen.py + scripts/akvs-trace.py.
     Архивация trace.log выполняется штатным zipfile (7z не требуется).
 =============================================================================
 """
 
 import os
 import sys
+import json
 import shutil
+import hashlib
 import zipfile
 import argparse
 import subprocess
@@ -107,11 +124,11 @@ PASS    = "admin"            # пароль                  (--password)
 TIMEOUT = 300                # таймаут запроса, сек    (--timeout)
 LEVEL   = 2                  # уровень контроля статики(--level, -l)
 
-# Где лежат бинари АК-ВС (jar, dyn.py, end.py, dictionary.txt)
+# Где лежат бинари АК-ВС (jar, trace_gen.py)
 LIB_SUBDIR = os.path.join("lib", "akvs")
 
 # Что скачивать на каждом этапе (-sd, может быть несколько значений)
-STATIC_DOWNLOAD  = ["data"]           # для dyn.py достаточно data/*.js
+STATIC_DOWNLOAD  = ["data"]           # для генерации трассы достаточно data/*.js
 DYNAMIC_DOWNLOAD = ["html", "data"]   # html — база отчёта, data — за metrics.json
 
 # Расширения исходников, которые анализирует АК-ВС 3 (C/C++, Java, C#, Go,
@@ -148,15 +165,28 @@ WORK_ROOT    = os.path.join(BASE_DIR, "akvs")
 LIB_DIR      = os.path.join(BASE_DIR, LIB_SUBDIR)
 
 DEFAULT_JAR      = os.path.join(LIB_DIR, "akvs-rest-client.jar")
-DYN_PY           = os.path.join(LIB_DIR, "dyn.py")
-END_PY           = os.path.join(LIB_DIR, "end.py")
-DICTIONARY       = os.path.join(LIB_DIR, "dictionary.txt")
+TRACE_CLI        = os.path.join(BASE_DIR, "scripts", "akvs-trace.py")
 DEFAULT_JAVA_BIN = os.environ.get("JAVA_BIN", "java")
+
+# Параметры генерации трассы (флаги, умолчания, проверки) задаёт
+# trace_gen.GenConfig; сама генерация идёт подпроцессом akvs-trace.py
+# (изоляция: сбой генератора не роняет прогон с проектом на сервере).
+sys.path.insert(0, LIB_DIR)
+from trace_gen import GenConfig  # noqa: E402
+
+# Seed конвейера по умолчанию: одна и та же статика — одна и та же трасса
+# (у akvs-trace.py по умолчанию seed случайный).
+SEED = 42
 
 
 # =============================================================================
 # ЛОГИРОВАНИЕ (один файл на проект, дописывается)
 # =============================================================================
+def _now_iso():
+    """Локальное время YYYY-MM-DDTHH:MM:SS."""
+    return datetime.now().isoformat(timespec="seconds")
+
+
 class ProjectLogger(object):
     def __init__(self, project_name):
         self.project_name = project_name
@@ -174,13 +204,13 @@ class ProjectLogger(object):
     def start_run(self):
         self._write("")
         self._write("=" * 70)
-        self._write("RUN START: {}".format(datetime.now().isoformat(timespec='seconds')))
+        self._write("RUN START: {}".format(_now_iso()))
         self._write("=" * 70)
 
     def end_run(self, status):
         self._write("-" * 70)
         self._write("RUN END: {}  status={}".format(
-            datetime.now().isoformat(timespec='seconds'), status))
+            _now_iso(), status))
         self._write("=" * 70)
 
     def info(self, message):
@@ -257,8 +287,7 @@ def check_java_available(java_bin, jar_path):
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError:
         problems.append("java не найден: '{}' (укажите --java-bin или $JAVA_BIN)".format(java_bin))
-    for path, name in ((jar_path, "jar"), (DYN_PY, "dyn.py"),
-                       (END_PY, "end.py"), (DICTIONARY, "dictionary.txt")):
+    for path, name in ((jar_path, "jar"), (TRACE_CLI, "akvs-trace.py")):
         if not os.path.isfile(path):
             problems.append("не найден {}: {}".format(name, path))
     return problems
@@ -314,6 +343,39 @@ def fresh_copytree(src, dst):
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
     shutil.copytree(src, dst)
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_run_manifest(path, project, cfg, trace_info):
+    """Манифест происхождения отчёта (sibling к каталогу отчёта).
+
+    По нему collect-package.py отличает отчёт реального динамического
+    прогона (trace.type == "file") от отчёта по сгенерированной трассе
+    (trace.type == "generated") и выводит пометку в строке статуса
+    (включение в комплект не блокируется).
+    Запись атомарная: tmp + os.replace.
+    """
+    manifest = {
+        "manifest_version": 1,
+        "tool": "akvs-analyze.py",
+        "project": project,
+        "generated_at": _now_iso(),
+        "server": "{}:{}".format(cfg['server'], cfg['port']),
+        "trace": trace_info,
+        "report_post_edited": False,
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
 
 
 def zip_sources(src_dir, zip_path, log, lang_filter=True):
@@ -443,9 +505,9 @@ def akvs_download_server_log(cfg, project, stage, log):
     """
     types_by_stage = {
         'static': ['p', 's'],
-        'dyn.py': ['p', 's'],
+        'trace': ['p', 's'],
         'dynamic': ['p', 'd'],
-        'end.py': ['p', 's', 'd'],
+        'report': ['p', 's', 'd'],
         'done': ['p', 's', 'd'],   # успешный прогон — полный набор для контроля
     }
     wt = types_by_stage.get(stage, ['p'])
@@ -482,7 +544,6 @@ def process_project(project, cfg, keep_raw, leftovers):
     downloads = os.path.join(work, "downloads")
     static_out  = os.path.join(downloads, "static")
     dynamic_out = os.path.join(downloads, "dynamic")
-    in_data = os.path.join(work, "in", "data")
     out_dir = os.path.join(work, "out")
     dyn_dir = os.path.join(work, "dyn")
 
@@ -501,9 +562,7 @@ def process_project(project, cfg, keep_raw, leftovers):
     if os.path.isdir(work):
         shutil.rmtree(work)
     os.makedirs(work)
-    os.makedirs(os.path.join(work, "in"))
     os.makedirs(out_dir)
-    shutil.copy2(DICTIONARY, os.path.join(work, "dictionary.txt"))
 
     status = "success"
     stage = None
@@ -540,14 +599,55 @@ def process_project(project, cfg, keep_raw, leftovers):
             raise StageError(stage, "не найдена reports/data в выгрузке статики")
         log.info("Статика data  : {}".format(st_data))
 
-        # ---------- 2. dyn.py -> out/trace.log ----------
-        stage = "dyn.py"
-        fresh_copytree(st_data, in_data)
-        if not run_cmd([sys.executable, DYN_PY], work, log, "dyn.py"):
-            raise StageError(stage, "dyn.py завершился с ошибкой")
+        # ---------- 2. trace.log: генерация из статики или реальная (--trace) ----------
+        stage = "trace"
         trace_log = os.path.join(out_dir, "trace.log")
+        if cfg.get('trace_file'):
+            shutil.copy2(cfg['trace_file'], trace_log)
+            log.info("Трасса        : реальная, из файла {}".format(cfg['trace_file']))
+            # Проверяем до загрузки: битую трассу сервер либо отвергнет после
+            # долгой обработки, либо посчитает по ней неверный отчёт.
+            cmd = [sys.executable, TRACE_CLI,
+                   "--validate", trace_log, "--static-data", st_data]
+            if not run_cmd(cmd, BASE_DIR, log, "akvs-trace.py --validate"):
+                raise StageError(stage, "трасса {} не прошла валидацию "
+                                        "(подробности в логе)".format(cfg['trace_file']))
+            trace_info = {"type": "file",
+                          "source": os.path.abspath(cfg['trace_file']),
+                          "sha256": _sha256(trace_log)}
+        else:
+            # Параметры — одним JSON (поля GenConfig); seed=None -> генератор
+            # выберет случайный, фактический вернётся в stats.
+            config_json = os.path.join(out_dir, "trace.config.json")
+            stats_json = os.path.join(out_dir, "trace.stats.json")
+            with open(config_json, "w", encoding="utf-8") as f:
+                json.dump(cfg['gen'].as_dict(), f, ensure_ascii=False, indent=2)
+            cmd = [sys.executable, TRACE_CLI,
+                   "--static-data", st_data, "--out", trace_log,
+                   "--config", config_json, "--stats-json", stats_json]
+            if not run_cmd(cmd, BASE_DIR, log, "akvs-trace.py"):
+                raise StageError(stage, "akvs-trace.py завершился с ошибкой")
+            trace_info = {"type": "generated",
+                          "generator": "scripts/akvs-trace.py",
+                          "sha256": _sha256(trace_log)}
+            # Полный набор параметров (с фактическим seed) и статистика —
+            # чтобы трассу можно было воспроизвести, даже если умолчания
+            # генератора поменяются.
+            try:
+                with open(stats_json, encoding="utf-8") as f:
+                    gen = json.load(f)
+                gconfig = gen.get("config") or {}
+                trace_info["generator_version"] = gen.get("generator_version")
+                trace_info["seed"] = gconfig.get("seed")
+                trace_info["seed_source"] = gconfig.get("seed_source")
+                trace_info["config"] = gconfig
+                trace_info["stats"] = gen.get("stats")
+                log.info("Seed трассы   : {} ({})".format(
+                    trace_info["seed"], trace_info["seed_source"]))
+            except (OSError, ValueError) as e:
+                log.error("Не прочитана статистика генератора {}: {}".format(stats_json, e))
         if not os.path.isfile(trace_log) or os.path.getsize(trace_log) == 0:
-            raise StageError(stage, "dyn.py не создал непустой out/trace.log")
+            raise StageError(stage, "не создан непустой trace.log")
 
         # trace.zip (штатным zipfile, без 7z)
         trace_zip = os.path.join(out_dir, "trace.zip")
@@ -563,34 +663,25 @@ def process_project(project, cfg, keep_raw, leftovers):
         if not run_cmd(cmd, BASE_DIR, log, "analyze dynamic"):
             raise StageError(stage, "analyze dynamic завершился с ошибкой")
 
-        # ---------- 4. Сборка отчёта + end.py ----------
-        stage = "end.py"
+        # ---------- 4. Отчёт (посчитан сервером по трассе; не правим) ----------
+        stage = "report"
         report_root = find_report_root(dynamic_out)
         if not report_root:
             raise StageError(stage, "не найден html-отчёт (index.html) в выгрузке динамики")
         log.info("HTML-отчёт    : {}".format(report_root))
         fresh_copytree(report_root, dyn_dir)
 
-        # В html-отчёте нет metrics.json — берём из data-выгрузки (нужен end.py)
+        # В html-отчёте нет metrics.json — добавляем из data-выгрузки
+        # (тоже серверный файл, для полноты data/ в опубликованном отчёте)
         metrics_json = find_file(dynamic_out, "metrics.json")
         if metrics_json:
-            shutil.copy2(metrics_json, os.path.join(dyn_dir, "data", "metrics.json"))
+            data_dir = os.path.join(dyn_dir, "data")
+            if not os.path.isdir(data_dir):
+                os.makedirs(data_dir)
+            shutil.copy2(metrics_json, os.path.join(data_dir, "metrics.json"))
             log.info("metrics.json  : добавлен из data-выгрузки")
         else:
-            log.error("metrics.json не найден в выгрузке — end.py может упасть")
-
-        # У «тривиальных» проектов (нет неопределённых ФО) сервер не создаёт
-        # папку data/fo_without_def, а end.py её ожидает. Создаём пустую:
-        # end.py всё равно выводит 0 неопределённых ФО (numberUncertainFO=0),
-        # так что результат идентичен обычному прогону.
-        fo_wd = os.path.join(dyn_dir, "data", "fo_without_def")
-        if not os.path.isdir(fo_wd):
-            os.makedirs(fo_wd)
-            log.info("data/fo_without_def отсутствует (нет неопределённых ФО) — "
-                     "создана пустая папка для end.py")
-
-        if not run_cmd([sys.executable, END_PY], work, log, "end.py"):
-            raise StageError(stage, "end.py завершился с ошибкой")
+            log.error("metrics.json не найден в выгрузке — в отчёте не будет data/metrics.json")
 
         # ---------- 5. Итоговый отчёт -> results/PROJ/akvs + summary ----------
         # На успешном прогоне обе папки проекта перезатираются (fresh_copytree).
@@ -601,6 +692,12 @@ def process_project(project, cfg, keep_raw, leftovers):
         summary_dir = os.path.join(SUMMARY_DIR, project)
         fresh_copytree(dyn_dir, summary_dir)
         log.info("Копия в summary: {}".format(summary_dir))
+
+        # Манифест происхождения (sibling к каталогу отчёта) — по нему
+        # collect-package.py помечает в статусе, какая была трасса.
+        write_run_manifest(result_dir + ".run.json", project, cfg, trace_info)
+        write_run_manifest(summary_dir + ".run.json", project, cfg, trace_info)
+        log.info("Манифест      : {}".format(result_dir + ".run.json"))
 
     except StageError as e:
         status = "failed"
@@ -703,7 +800,7 @@ def acquire_lock(force=False):
     try:
         with open(LOCK_PATH, 'w') as f:
             f.write("{} {}".format(os.getpid(),
-                                   datetime.now().isoformat(timespec='seconds')))
+                                   _now_iso()))
     except Exception as e:
         print("[ОШИБКА] Не удалось создать лок {}: {}".format(LOCK_PATH, e))
         return False
@@ -722,7 +819,7 @@ def release_lock():
 def main():
     parser = argparse.ArgumentParser(
         description="Последовательный анализ проектов через АК-ВС "
-                    "(static -> dyn.py -> dynamic -> end.py -> delete)",
+                    "(static -> trace -> dynamic -> delete)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Подробности и структуру каталогов см. в шапке файла.",
     )
@@ -737,6 +834,14 @@ def main():
     parser.add_argument('--level',    type=int, default=LEVEL,   help='Уровень контроля статики (default: {})'.format(LEVEL))
     parser.add_argument('--java-bin', default=DEFAULT_JAVA_BIN,  help='Путь/имя java (default: $JAVA_BIN или "java")')
     parser.add_argument('--jar',      default=DEFAULT_JAR,       help='Путь к akvs-rest-client.jar')
+    parser.add_argument('--trace', metavar='FILE', default=None,
+                        help='Реальная трасса динамического этапа (trace.log). '
+                             'Только вместе с одним --project.')
+    parser.add_argument('--synthetic', action='store_true',
+                        help='Сгенерировать трассу из статики (akvs-trace.py) — '
+                             'тестовый прогон без сборки изделия. '
+                             'Нужен ровно один из --trace / --synthetic.')
+    GenConfig.add_arguments(parser, seed=SEED)
     parser.add_argument('--keep-raw', action='store_true',       help='Не удалять сырые выгрузки/рабочие файлы')
     parser.add_argument('--no-lang-filter', action='store_true',
                         help='Паковать ВСЕ файлы (иначе только расширения языков АК-ВС)')
@@ -750,7 +855,25 @@ def main():
         'timeout': args.timeout, 'level': args.level,
         'java': args.java_bin, 'jar': args.jar,
         'lang_filter': not args.no_lang_filter,
+        'trace_file': args.trace,
+        'gen': GenConfig.from_args(args),
     }
+
+    # Источник трассы — явно: забытый --trace на реальном изделии иначе
+    # молча дал бы синтетический отчёт. Проверяется до статики (она долгая),
+    # как и параметры генератора (опечатка 95 вместо 0.95).
+    if bool(args.trace) == bool(args.synthetic):
+        print("[ОШИБКА] Укажите ровно один источник трассы:")
+        print("  --trace FILE   реальная трасса динамического этапа")
+        print("  --synthetic    сгенерировать трассу из статики (тестовый прогон)")
+        sys.exit(2)
+    if args.synthetic:
+        bad = cfg['gen'].validate()
+        if bad:
+            print("[ОШИБКА] Неверные параметры генерации трассы:")
+            for b in bad:
+                print("  - {}".format(b))
+            sys.exit(2)
 
     print("AK-VS analyze")
     print("BASE_DIR : {}".format(BASE_DIR))
@@ -782,6 +905,15 @@ def main():
 
     print("Проектов к анализу: {}".format(len(projects)))
     print("Список: {}".format(', '.join(projects)))
+
+    if cfg['trace_file']:
+        if len(projects) != 1:
+            print("[ОШИБКА] --trace имеет смысл только с одним проектом "
+                  "(укажите --project): трасса одна, а проектов {}".format(len(projects)))
+            sys.exit(2)
+        if not os.path.isfile(cfg['trace_file']):
+            print("[ОШИБКА] Файл трассы не найден: {}".format(cfg['trace_file']))
+            sys.exit(1)
 
     # Лок от параллельного запуска (сервер держит 1 проект — два прогона
     # конфликтуют). Снимается в finally ниже.
