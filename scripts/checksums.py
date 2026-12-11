@@ -6,7 +6,7 @@ checksums.py — КС дистрибутива по origin_bin и исходны
   - Отдельные файлы для bin и src в checksums/bin/ и checksums/src/.
   - Для rhash -G и gostsum имя файла содержит gostsum.
   - Выбор системной утилиты параметром (--tool) или в интерактивном диалоге.
-  - --builtin: встроенные POSIX cksum, Стрибог-256 и Стрибог-512.
+  - --builtin: встроенные POSIX cksum, MD5, Стрибог-256 и Стрибог-512.
   - Пропуск архивов, которые были распакованы (рядом есть <file>_dir / <file>_unpack).
   - Суффиксы _unpack и _dir удаляются из путей в отчёте.
 
@@ -15,10 +15,12 @@ checksums.py — КС дистрибутива по origin_bin и исходны
     python3 scripts/checksums.py --tool "rhash -G"
     python3 scripts/checksums.py --tool gostsum --project PROJ1
     python3 scripts/checksums.py --tool gost12-256 --builtin --project PROJ1
+    python3 scripts/checksums.py --tool md5sum --builtin --project PROJ1
 """
 
 import argparse
 import binascii
+import hashlib
 import io
 import os
 import shlex
@@ -118,11 +120,13 @@ PRESET_TOOLS = [
     ("rhash -G", "rhash -G (ГОСТ-12 256)"),
     ("sha256sum", "sha256sum"),
 ]
-BUILTIN_TOOLS = {"cksum": None, "gost12-256": 256, "gost12-512": 512}
+BUILTIN_TOOLS = {"cksum": None, "md5sum": None, "gost12-256": 256, "gost12-512": 512}
 CHECKSUM_SECTIONS = ("bin", "src")
 
 
 def builtin_label(tool):
+    if tool == "md5sum":
+        return "MD5"
     bits = BUILTIN_TOOLS[tool]
     return "Стрибог-{}".format(bits) if bits else "POSIX cksum"
 
@@ -215,6 +219,19 @@ def calc_builtin_cksum(file_path):
     crc = binascii.crc32(length_bytes.translate(CRC32_BIT_REVERSE), crc)
     crc = int.from_bytes(crc.to_bytes(4, "little").translate(CRC32_BIT_REVERSE), "big")
     return "{} {}".format(crc, size)
+
+
+def calc_builtin_md5(file_path):
+    """Потоковый MD5 через стандартную библиотеку Python."""
+    try:
+        digest = hashlib.md5(usedforsecurity=False)
+    except TypeError:
+        # Python 3.5–3.8 поддерживают MD5 без этого параметра.
+        digest = hashlib.md5()
+    with open(file_path, "rb") as source:
+        for chunk in iter(lambda: source.read(MIB), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _make_streebog_lps_table(matrix_rows):
@@ -419,6 +436,8 @@ def calc_batch(cmd_parts, files, root_dir, kind, builtin=False):
         try:
             if streebog_bits:
                 lines.append(format_checksum(calc_builtin_streebog(path, streebog_bits), path, root_dir))
+            elif builtin and cmd_parts[0] == "md5sum":
+                lines.append(format_checksum(calc_builtin_md5(path), path, root_dir))
             elif builtin:
                 lines.append(format_checksum(calc_builtin_cksum(path), path, root_dir))
             else:
@@ -614,12 +633,13 @@ def main():
   ./checksums.py --tool "rhash -G" --batch-size 1000 --threads 4
   ./checksums.py --tool sha256sum --threads 1
   ./checksums.py --tool cksum --builtin
+  ./checksums.py --tool md5sum --builtin
   ./checksums.py --tool gost12-256 --builtin
   ./checksums.py --tool gost12-512 --builtin
 
 ВАЖНО:
   Без --tool открывается меню (только интерактивно).
-  --builtin действует с cksum, gost12-256 и gost12-512.
+  --builtin действует с cksum, md5sum, gost12-256 и gost12-512.
   Встроенный Стрибог замеряет скорость на этой машине и показывает примерное
   время по суммарному размеру файлов перед расчётом каждого проекта.
   Без --builtin всегда используется выбранная внешняя утилита, без автозамены.
@@ -634,7 +654,7 @@ def main():
                         help="Команда КС: md5sum, sha256sum, cksum, gostsum, 'rhash -G' или своя. "
                              "Для встроенного Стрибога: gost12-256, gost12-512")
     parser.add_argument("--builtin", action="store_true",
-                        help="Встроенный расчёт без внешней утилиты для cksum, gost12-256, gost12-512")
+                        help="Встроенный расчёт без внешней утилиты для cksum, md5sum, gost12-256, gost12-512")
     parser.add_argument("--batch-size", type=positive_int, default=DEFAULT_BATCH_SIZE,
                         help="Максимум файлов в пакете (по умолчанию: %(default)s)")
     parser.add_argument("--threads", type=positive_int, default=DEFAULT_THREADS,
@@ -654,7 +674,7 @@ def main():
 
     cmd_parts = shlex.split(tool_cmd)
     if args.builtin and (len(cmd_parts) != 1 or cmd_parts[0] not in BUILTIN_TOOLS):
-        parser.error("--builtin поддерживается для --tool cksum, gost12-256 или gost12-512")
+        parser.error("--builtin поддерживается для --tool cksum, md5sum, gost12-256 или gost12-512")
     if not args.builtin and not shutil.which(cmd_parts[0]):
         print("[ERROR] Утилита '{}' не найдена в PATH.".format(cmd_parts[0]))
         sys.exit(1)
