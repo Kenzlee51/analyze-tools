@@ -103,6 +103,30 @@ find results -name '*_v[0-9]*.json' -printf '%TY-%Tm-%Td %TH:%TM  %p\n' | sort
 
 ---
 
+## АК-ВС (Приложение 3)
+
+`scripts/akvs-analyze.py` прогоняет проекты из `unpacked/<П>/src` через
+сервер АК-ВС: статика → трасса → динамика → удаление проекта. Отчёт считает
+сервер и публикует в `results/<П>/akvs/` без правок; рядом пишется манифест
+происхождения `akvs.run.json`. Источник трассы указывается явно:
+
+```bash
+# реальная трасса динамического этапа (один проект)
+python3 scripts/akvs-analyze.py --project NPUR.34018-01 --trace trace.log
+
+# тестовый стенд без сборки: трасса генерируется из статики
+python3 scripts/akvs-analyze.py --synthetic
+```
+
+Без `--trace`/`--synthetic` скрипт завершается с кодом 2. Генератор трассы —
+`lib/akvs/trace_gen.py` + CLI `scripts/akvs-trace.py`, тесты —
+`python -m unittest discover -s test/akvs`. Модель генерации — в шапке
+`lib/akvs/trace_gen.py`, параметры — `scripts/akvs-trace.py --help`.
+`collect-package.py` включает отчёт в комплект и помечает синтетическую
+трассу в строке статуса. Python 3.12+ (только АК-ВС-часть).
+
+---
+
 ## Согласованные (доверенные) носители
 
 Часть изделия законно состоит из сторонних материалов, состав которых
