@@ -15,7 +15,7 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
         project delete    (проект на сервере удаляется ВСЕГДА)
 
     Итоговый распакованный отчёт с правками end.py кладётся в
-    results/PROJ/akvs/.
+    results/PROJ/akvs/. С --csv туда же сохраняется defects.csv от АК-ВС.
 
     Если проект падает на каком-то шаге — с сервера скачивается лог
     (project + лог упавшей стадии) в logs/akvs/PROJ/serverlog/, ошибка
@@ -44,11 +44,13 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
                           (по умолчанию lib/akvs/akvs-rest-client.jar)
     --keep-raw            Не удалять сырые выгрузки и рабочие файлы проекта
                           (по умолчанию они чистятся после каждого проекта)
+    --csv                 Сохранить CSV-отчёт о дефектах вместе с HTML-отчётом
     -h, --help            Показать справку
 
 ПРИМЕРЫ:
     python3 scripts/akvs-analyze.py
     python3 scripts/akvs-analyze.py --project my-project
+    python3 scripts/akvs-analyze.py --project my-project --csv
     python3 scripts/akvs-analyze.py --project a --project b --keep-raw
     python3 scripts/akvs-analyze.py --server 10.0.0.5 --port 11000
     python3 scripts/akvs-analyze.py --login user --password secret
@@ -446,6 +448,7 @@ def akvs_download_server_log(cfg, project, stage, log):
         'dyn.py': ['p', 's'],
         'dynamic': ['p', 'd'],
         'end.py': ['p', 's', 'd'],
+        'csv': ['p', 's', 'd'],
         'done': ['p', 's', 'd'],   # успешный прогон — полный набор для контроля
     }
     wt = types_by_stage.get(stage, ['p'])
@@ -591,6 +594,22 @@ def process_project(project, cfg, keep_raw, leftovers):
 
         if not run_cmd([sys.executable, END_PY], work, log, "end.py"):
             raise StageError(stage, "end.py завершился с ошибкой")
+
+        if cfg.get('export_csv'):
+            stage = "csv"
+            csv_out = os.path.join(downloads, "csv")
+            cmd = [cfg['java'], '-jar', cfg['jar'], 'download', 'results'] \
+                + auth_args(cfg) + ['-n', project, '-o', csv_out, '-sd', 'csv']
+            if not run_cmd(cmd, BASE_DIR, log, "download results (csv)"):
+                raise StageError(stage, "не удалось скачать CSV-отчёт о дефектах")
+
+            csv_files = [os.path.join(dirpath, name)
+                         for dirpath, _, filenames in os.walk(csv_out)
+                         for name in filenames if name.lower().endswith(".csv")]
+            if len(csv_files) != 1:
+                raise StageError(stage, "ожидался один CSV-отчёт, найдено: {}".format(len(csv_files)))
+            shutil.copy2(csv_files[0], os.path.join(dyn_dir, "defects.csv"))
+            log.info("CSV-отчёт о дефектах добавлен: defects.csv")
 
         # ---------- 5. Итоговый отчёт -> results/PROJ/akvs + summary ----------
         # На успешном прогоне обе папки проекта перезатираются (fresh_copytree).
@@ -738,6 +757,8 @@ def main():
     parser.add_argument('--java-bin', default=DEFAULT_JAVA_BIN,  help='Путь/имя java (default: $JAVA_BIN или "java")')
     parser.add_argument('--jar',      default=DEFAULT_JAR,       help='Путь к akvs-rest-client.jar')
     parser.add_argument('--keep-raw', action='store_true',       help='Не удалять сырые выгрузки/рабочие файлы')
+    parser.add_argument('--csv', action='store_true',
+                        help='Сохранить defects.csv рядом с HTML-отчётом')
     parser.add_argument('--no-lang-filter', action='store_true',
                         help='Паковать ВСЕ файлы (иначе только расширения языков АК-ВС)')
     parser.add_argument('--force', action='store_true',
@@ -750,6 +771,7 @@ def main():
         'timeout': args.timeout, 'level': args.level,
         'java': args.java_bin, 'jar': args.jar,
         'lang_filter': not args.no_lang_filter,
+        'export_csv': args.csv,
     }
 
     print("AK-VS analyze")
