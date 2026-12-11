@@ -6,6 +6,7 @@ checksums.py — КС дистрибутива по origin_bin и исходны
   - Отдельные файлы для bin и src в checksums/bin/ и checksums/src/.
   - Для rhash -G и gostsum имя файла содержит gostsum.
   - Выбор системной утилиты параметром (--tool) или в интерактивном диалоге.
+  - --tool cksum --builtin: встроенный POSIX cksum без внешней утилиты.
   - Пропуск архивов, которые были распакованы (рядом есть <file>_dir / <file>_unpack).
   - Суффиксы _unpack и _dir удаляются из путей в отчёте.
 
@@ -16,6 +17,7 @@ checksums.py — КС дистрибутива по origin_bin и исходны
 """
 
 import argparse
+import binascii
 import os
 import shlex
 import shutil
@@ -35,6 +37,10 @@ DEFAULT_THREADS = 4
 MAX_BATCH_ARG_BYTES = 128 * 1024
 PROGRESS_INTERVAL = 2.0
 
+# POSIX CRC-32/CKSUM: отражение битов для использования быстрого binascii.crc32.
+CRC32_BIT_REVERSE = bytes(int('{:08b}'.format(i)[::-1], 2) for i in range(256))
+CRC32_CHUNK_SIZE = 1024 * 1024
+
 PRESET_TOOLS = [
     ("md5sum",   "md5sum"),
     ("gostsum",  "gostsum 12 256"),
@@ -44,11 +50,14 @@ PRESET_TOOLS = [
 ]
 
 
-def choose_tool_interactive():
+def choose_tool_interactive(builtin=False):
     print("\nВыберите утилиту для расчёта контрольных сумм:")
     for idx, (cmd, label) in enumerate(PRESET_TOOLS, 1):
         exe = shlex.split(cmd)[0]
-        avail = "доступна" if shutil.which(exe) else "НЕ найдена"
+        if builtin:
+            avail = "встроенный алгоритм" if cmd == "cksum" else "не поддерживает --builtin"
+        else:
+            avail = "доступна" if shutil.which(exe) else "НЕ найдена"
         print("  {}. {:<20} [{}]".format(idx, label, avail))
     print("  0. Ввести свою команду")
 
@@ -107,6 +116,23 @@ def format_checksum(checksum, file_path, root_dir):
     rel_clean = rel_clean.encode("utf-8", errors="surrogateescape").decode(
         "utf-8", errors="backslashreplace")
     return "{}  {}".format(checksum, rel_clean)
+
+
+def calc_builtin_cksum(file_path):
+    """CRC-32/CKSUM: CRC по байтам файла и его длине, как POSIX cksum."""
+    crc = 0xFFFFFFFF
+    size = 0
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(CRC32_CHUNK_SIZE)
+            if not chunk:
+                break
+            size += len(chunk)
+            crc = binascii.crc32(chunk.translate(CRC32_BIT_REVERSE), crc)
+    length_bytes = size.to_bytes((size.bit_length() + 7) // 8, "little")
+    crc = binascii.crc32(length_bytes.translate(CRC32_BIT_REVERSE), crc)
+    crc = int.from_bytes(crc.to_bytes(4, "little").translate(CRC32_BIT_REVERSE), "big")
+    return "{} {}".format(crc, size)
 
 
 def calc_checksum(cmd_parts, file_path, root_dir):
@@ -194,10 +220,10 @@ def parse_batch_output(stdout, files, kind, separator):
     return [found[os.fsencode(path)] for path in files]
 
 
-def calc_batch(cmd_parts, files, root_dir, kind):
+def calc_batch(cmd_parts, files, root_dir, kind, builtin=False):
     """Возвращаем результаты в исходном порядке; при сбое считаем по одному."""
     fallback = False
-    if kind:
+    if kind and not builtin:
         try:
             # GNU -z сохраняет исходные байты имён, включая пробелы и переводы строк.
             # Для старых cksum и ГОСТ принимаем обычный вывод только после
@@ -226,7 +252,10 @@ def calc_batch(cmd_parts, files, root_dir, kind):
     lines, errors = [], []
     for path in files:
         try:
-            lines.append(calc_checksum(cmd_parts, path, root_dir))
+            if builtin:
+                lines.append(format_checksum(calc_builtin_cksum(path), path, root_dir))
+            else:
+                lines.append(calc_checksum(cmd_parts, path, root_dir))
         except Exception as exc:
             errors.append((path, str(exc)))
     return lines, errors, fallback
@@ -258,7 +287,7 @@ def report_tool_tag(tool_cmd):
 
 
 def process_subdir(project, subdir_name, cmd_parts, tool_tag,
-                   batch_size=DEFAULT_BATCH_SIZE, threads=DEFAULT_THREADS):
+                   batch_size=DEFAULT_BATCH_SIZE, threads=DEFAULT_THREADS, builtin=False):
     # Приложение 1 — origin_bin, Приложение 2 — src.
     # Имя выходного каталога Приложения 1 остаётся checksums/bin.
     source_subdir = "origin_bin" if subdir_name == "bin" else subdir_name
@@ -275,7 +304,7 @@ def process_subdir(project, subdir_name, cmd_parts, tool_tag,
     os.makedirs(out_dir, exist_ok=True)
     out_file = os.path.join(out_dir, "{}_{}.txt".format(project, tool_tag))
 
-    kind = batch_kind(cmd_parts)
+    kind = None if builtin else batch_kind(cmd_parts)
     batches = list(iter_batches(files, batch_size, cmd_parts))
     results = [None] * len(batches)
     errors, completed, fallback_count = 0, 0, 0
@@ -283,11 +312,11 @@ def process_subdir(project, subdir_name, cmd_parts, tool_tag,
     last_progress = time.monotonic()
     print("  [{}] Файлов: {}; пакетов: {}; потоков: {}; режим: {}".format(
         subdir_name, total, len(batches), min(threads, len(batches)),
-        "пакетный" if kind else "пофайловый"), flush=True)
+        "встроенный POSIX cksum" if builtin else ("пакетный" if kind else "пофайловый")), flush=True)
 
     if batches:
         with ThreadPoolExecutor(max_workers=min(threads, len(batches))) as pool:
-            futures = {pool.submit(calc_batch, cmd_parts, batch, target_dir, kind): idx
+            futures = {pool.submit(calc_batch, cmd_parts, batch, target_dir, kind, builtin): idx
                        for idx, batch in enumerate(batches)}
             for future in as_completed(futures):
                 idx = futures[future]
@@ -327,15 +356,19 @@ def main():
         epilog="""ВХОД: unpacked/PROJ/origin_bin/ и unpacked/PROJ/src/.
 РЕЗУЛЬТАТ: results/PROJ/checksums/{bin,src}/PROJ_АЛГОРИТМ.txt.
 ЗАВИСИМОСТИ: Python 3 и выбранная утилита КС в PATH.
+Для --tool cksum --builtin достаточно Python 3.
 
 ПРИМЕРЫ:
   ./checksums.py
   ./checksums.py --project PROJ --tool md5sum
   ./checksums.py --tool "rhash -G" --batch-size 1000 --threads 4
   ./checksums.py --tool sha256sum --threads 1
+  ./checksums.py --tool cksum --builtin
 
 ВАЖНО:
   Без --tool открывается меню (только интерактивно).
+  --builtin включает встроенный POSIX cksum (только для --tool cksum).
+  Без --builtin всегда используется выбранная внешняя утилита, без автозамены.
   Распакованные архивы и симлинки пропускаются; _dir/_unpack удаляются из путей.
   Имена файлов не меняются; некорректный UTF-8 экранируется в отчёте.
   Неизвестные команды и неподдерживаемые пакеты считаются пофайлово.
@@ -345,6 +378,8 @@ def main():
                         help="Имя проекта (можно несколько раз; по умолчанию все из unpacked/)")
     parser.add_argument("--tool", default=None,
                         help="Команда КС: md5sum, sha256sum, cksum, gostsum, 'rhash -G' или своя")
+    parser.add_argument("--builtin", action="store_true",
+                        help="Встроенный POSIX cksum без внешней утилиты (только для --tool cksum)")
     parser.add_argument("--batch-size", type=positive_int, default=DEFAULT_BATCH_SIZE,
                         help="Максимум файлов в пакете (по умолчанию: %(default)s)")
     parser.add_argument("--threads", type=positive_int, default=DEFAULT_THREADS,
@@ -360,10 +395,12 @@ def main():
         if not sys.stdin.isatty():
             print("[ERROR] Не задан --tool при неинтерактивном запуске.")
             sys.exit(1)
-        tool_cmd = choose_tool_interactive()
+        tool_cmd = choose_tool_interactive(builtin=args.builtin)
 
     cmd_parts = shlex.split(tool_cmd)
-    if not shutil.which(cmd_parts[0]):
+    if args.builtin and cmd_parts != ["cksum"]:
+        parser.error("--builtin поддерживается только для --tool cksum")
+    if not args.builtin and not shutil.which(cmd_parts[0]):
         print("[ERROR] Утилита '{}' не найдена в PATH.".format(cmd_parts[0]))
         sys.exit(1)
 
@@ -377,11 +414,13 @@ def main():
         sys.exit(1)
 
     print("\nУтилита: {}".format(tool_cmd))
+    if args.builtin:
+        print("Реализация: встроенный POSIX cksum (--builtin)")
     print("Размер пакета: {} | Потоков: {}".format(args.batch_size, args.threads))
     for proj in projects:
         print("\n[Проект: {}]".format(proj))
-        process_subdir(proj, "bin", cmd_parts, tool_tag, args.batch_size, args.threads)
-        process_subdir(proj, "src", cmd_parts, tool_tag, args.batch_size, args.threads)
+        process_subdir(proj, "bin", cmd_parts, tool_tag, args.batch_size, args.threads, builtin=args.builtin)
+        process_subdir(proj, "src", cmd_parts, tool_tag, args.batch_size, args.threads, builtin=args.builtin)
 
     print("\nГотово. Результаты в {}/<PROJ>/checksums/bin/ и src/".format(RESULTS_DIR))
 
