@@ -12,10 +12,11 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
             -> akvs-trace.py (генерация trace.log из результатов статики;
                               либо реальная трасса из файла, см. --trace)
         analyze dynamic  -> скачивание html + data
+            -> end.py (проверка ФО и запись end.stats.json)
         project delete    (проект на сервере удаляется ВСЕГДА)
 
-    Итоговый распакованный отчёт кладётся в results/PROJ/akvs/ БЕЗ правок —
-    его считает сервер по загруженной трассе. Рядом пишется манифест
+    В results/PROJ/akvs/ добавляется статистика проверки, серверные данные
+    сохраняются без изменений. Рядом пишется манифест
     происхождения results/PROJ/akvs.run.json: откуда взялась трасса
     (сгенерирована — с каким seed и покрытием, или подана файлом).
     collect-package.py копирует отчёт в комплект как есть; происхождение
@@ -175,6 +176,7 @@ DEFAULT_JAVA_BIN = os.environ.get("JAVA_BIN", "java")
 # trace_gen.GenConfig; сама генерация идёт подпроцессом akvs-trace.py
 # (изоляция: сбой генератора не роняет прогон с проектом на сервере).
 sys.path.insert(0, LIB_DIR)
+import end as postprocess  # noqa: E402
 from trace_gen import GenConfig  # noqa: E402
 
 # Seed конвейера по умолчанию: одна и та же статика — одна и та же трасса
@@ -373,6 +375,8 @@ def write_run_manifest(path, project, cfg, trace_info):
         "server": "{}:{}".format(cfg['server'], cfg['port']),
         "trace": trace_info,
         "report_post_edited": False,
+        "postprocess": {"stats": postprocess.STATS,
+                        "simulation": postprocess.MODEL if cfg.get("simulate_percent") else None},
     }
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -512,6 +516,7 @@ def akvs_download_server_log(cfg, project, stage, log):
         'dynamic': ['p', 'd'],
         'report': ['p', 's', 'd'],
         'csv': ['p', 's', 'd'],
+        'end': ['p', 's', 'd'],
         'done': ['p', 's', 'd'],   # успешный прогон — полный набор для контроля
     }
     wt = types_by_stage.get(stage, ['p'])
@@ -703,14 +708,31 @@ def process_project(project, cfg, keep_raw, leftovers):
             shutil.copy2(csv_files[0], os.path.join(dyn_dir, "defects.csv"))
             log.info("CSV-отчёт о дефектах добавлен: defects.csv")
 
-        # ---------- 5. Итоговый отчёт -> results/PROJ/akvs + summary ----------
+        # ---------- 5. Проверка копии до изменения опубликованных каталогов ----------
+        stage = "end"
+        processed = os.path.join(work, "processed")
+        try:
+            stats = postprocess.process(
+                dyn_dir, processed, trace_type=trace_info["type"],
+                trace_stats=trace_info.get("stats"), seed=trace_info.get("seed"),
+                simulate_percent=cfg.get("simulate_percent", 0))
+        except (OSError, ValueError) as exc:
+            raise StageError(stage, f"end.py: {exc}") from exc
+        log.info(f"end.py: совпадений по словарю {len(stats['known_external'])}, "
+                 f"избыточных ФО в трассе {len(stats['redundant_in_trace'])}")
+        for warning in stats["warnings"]:
+            log.info("end.py: предупреждение: " + warning)
+
+        # ---------- 6. Итоговый отчёт -> results/PROJ/akvs + summary ----------
+        stage = "report"
         # На успешном прогоне обе папки проекта перезатираются (fresh_copytree).
         result_dir = os.path.join(RESULTS_DIR, project, "akvs")
-        fresh_copytree(dyn_dir, result_dir)
+        fresh_copytree(dyn_dir, result_dir + ".original")
+        fresh_copytree(processed, result_dir)
         log.info("Готовый отчёт : {}".format(result_dir))
 
         summary_dir = os.path.join(SUMMARY_DIR, project)
-        fresh_copytree(dyn_dir, summary_dir)
+        fresh_copytree(processed, summary_dir)
         log.info("Копия в summary: {}".format(summary_dir))
 
         # Манифест происхождения (sibling к каталогу отчёта) — по нему
@@ -861,6 +883,8 @@ def main():
                         help='Сгенерировать трассу из статики (akvs-trace.py) — '
                              'тестовый прогон без сборки изделия. '
                              'Нужен ровно один из --trace / --synthetic.')
+    parser.add_argument('--simulate-percent', type=int, default=0, metavar='0..100',
+                        help='Отдельная модель случайных связей ФО, только с --synthetic')
     GenConfig.add_arguments(parser, seed=SEED)
     parser.add_argument('--keep-raw', action='store_true',       help='Не удалять сырые выгрузки/рабочие файлы')
     parser.add_argument('--csv', action='store_true',
@@ -880,6 +904,7 @@ def main():
         'trace_file': args.trace,
         'gen': GenConfig.from_args(args),
         'export_csv': args.csv,
+        'simulate_percent': args.simulate_percent,
     }
 
     # Источник трассы — явно: забытый --trace на реальном изделии иначе
@@ -890,6 +915,8 @@ def main():
         print("  --trace FILE   реальная трасса динамического этапа")
         print("  --synthetic    сгенерировать трассу из статики (тестовый прогон)")
         sys.exit(2)
+    if not 0 <= args.simulate_percent <= 100 or (args.simulate_percent and not args.synthetic):
+        parser.error("--simulate-percent требует --synthetic и значение от 0 до 100")
     if args.synthetic:
         bad = cfg['gen'].validate()
         if bad:
