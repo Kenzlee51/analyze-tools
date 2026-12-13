@@ -105,7 +105,7 @@ def cmd_generate(args):
     static = trace_gen.load_static(args.static_data)
     log("Функций (fo.js)         : {}".format(len(static.fn_ids)))
     log("Связей ФО (fo_rel.js)  : {}".format(len(static.fo_rel)))
-    log("Функций с ветвями      : {}".format(len(static.branch_map)))
+    log("Ветвей (сервер)         : {}".format(len(static.branch_ids)))
     for w in static.warnings:
         log("ВНИМАНИЕ: {}".format(w))
     if cfg.target_events > cfg.max_events:
@@ -125,17 +125,33 @@ def cmd_generate(args):
     log("Покрытие функций       : {}/{} ({:.1%}), цель {:.0%}".format(
         stats["functions_covered"], stats["functions_total"],
         stats["coverage_functions"], cfg.coverage_functions))
-    log("Покрытие ветвей        : {}/{} ({:.1%}), цель {:.0%}".format(
-        stats["branches_covered"], stats["branches_total"],
-        stats["coverage_branches"], cfg.coverage_branches))
+    log("Покрытие ветвей        : {}/{} ({:.1%}), цель {:.0%}; от всех на сервере "
+        "{}/{} ({:.1%}), не привязаны сервером: {}".format(
+            stats["branches_covered"], stats["branches_total"],
+            stats["coverage_branches"], cfg.coverage_branches,
+            stats["branches_covered"] + stats["branches_unbound_covered"],
+            stats["branches_server"],
+            stats["coverage_branches_server"], stats["branches_unbound"]))
+    log("Покрытие вызовов       : {}/{} ({:.1%}), цель {:.0%}; fo_rel по ближайшей "
+        "функции {}/{}".format(
+            stats["calls_covered"], stats["calls_eligible"], stats["coverage_calls"],
+            cfg.coverage_calls, stats["fo_rel_covered"], stats["fo_rel_total"]))
+    if stats["bb_total"]:
+        log("Блоки (оценка)         : {}/{} ({:.1%}); потолок при всех функциях и "
+            "ветвях {} ({:.1%})".format(
+                stats["bb_covered"], stats["bb_total"], stats["coverage_bb"],
+                stats["bb_ceiling"], float(stats["bb_ceiling"]) / stats["bb_total"]))
+    if cfg.unbound_branches:
+        log("Непривязанных ветвей   : {}/{} (вне функций)".format(
+            stats["branches_unbound_covered"], stats["branches_unbound"]))
     log("Прогонов / доборов     : {}/{}".format(stats["runs"], stats["fixup_runs"]))
     if stats["undefined_calls"]:
         log("Вызовов неопределённых ФО (в трассу не попадают): {}".format(
             stats["undefined_calls"]))
-    if stats["orphan_branches"] or stats["duplicate_branches"]:
-        log("ВНИМАНИЕ: ветвей без функции в fo.js: {}, повторов ветвей: {} "
+    if stats["unknown_relations"] or stats["duplicate_branches"]:
+        log("ВНИМАНИЕ: связей на неизвестные id: {}, ветвей у второго родителя: {} "
             "(не учитываются в покрытии)".format(
-                stats["orphan_branches"], stats["duplicate_branches"]))
+                stats["unknown_relations"], stats["duplicate_branches"]))
     if stats["unreachable_functions"]:
         log("ВНИМАНИЕ: функций, недостижимых из точек входа: {}".format(
             stats["unreachable_functions"]))
@@ -164,7 +180,9 @@ def cmd_validate(args):
         return 1
     static = trace_gen.load_static(args.static_data) if args.static_data else None
     # Потоково: трасса в миллионы строк не читается в память целиком
-    v = trace_gen.validate_file(args.validate, static, max_errors=50)
+    v = trace_gen.validate_file(args.validate, static, max_errors=50,
+                                allow_top_branches=getattr(args, "unbound_branches",
+                                                           trace_gen.GenConfig().unbound_branches))
     if v.error_count:
         print("[ОШИБКА] {}: {} ошибок валидации:".format(args.validate, v.error_count))
         for e in v.errors:

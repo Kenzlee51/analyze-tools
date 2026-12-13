@@ -9,6 +9,10 @@ trace_gen.py — детерминированный генератор трас�
   - стековая дисциплина по построению: каждый вход f:i закрывается своим
     f:o, ветви вложены в спан функции-владельца (dyn.py писал «звёздочки»
     из статического списка связей);
+  - вложенность по дереву fo_branch_rel.js (v4): функция -> ветви верхнего
+    уровня, ветвь -> вложенные ветви и вызовы, которые сервер относит к ней.
+    Сервер подтверждает связь по вложенности в трассе; ветви, не
+    привязанные сервером ни к одной функции, в трассу не попадают;
   - события внутри спана (ветви и вложенные вызовы) идут в порядке
     возрастания <файл>:<строка> идентификатора, как в тексте программы;
   - повторные входы/выходы: трасса состоит из нескольких сценарных
@@ -24,9 +28,20 @@ trace_gen.py — детерминированный генератор трас�
     (error_penalty), реже — магистральный поток;
   - целевое покрытие добирается принудительными прогонами до факта, а не
     угадывается независимым Бернулли по связям;
-  - за один вызов функция проходит лишь подмножество своих ветвей
-    (branch_take), а не все сразу: взаимоисключающие ветви не встречаются
-    в одном спане систематически, как у реального выполнения;
+  - за один проход функция или ветвь проходит лишь подмножество своих
+    ветвей (branch_take, catch — реже), а не все сразу: взаимоисключающие
+    ветви не встречаются в одном спане систематически, как у реального
+    выполнения; повторяются только циклы (loop_repeat, max_repeats);
+  - функции с ветвями исключаются из покрытия в последнюю очередь: иначе
+    вместе с функцией теряются её ветви и цель по ветвям недостижима;
+  - связи вызовов (v5): (функция, вызов в теле) и (ветвь, вызов в ней)
+    добираются до coverage_calls от связей между пройденными узлами.
+    Сервер подтверждает ветвь -> вызов по вложенности, а fo_rel — по
+    ближайшей функции вверх по трассе;
+  - ветви, не привязанные сервером ни к одной функции, идут в конце
+    трассы отдельными прогонами вне функций (доля coverage_branches;
+    unbound_branches, по умолчанию включено; с --no-unbound-branches в
+    трассу не попадают);
   - точки входа (корни графа вызовов) покрываются с вероятностью
     root_coverage (по умолчанию 1.0 — как при реальном запуске);
   - вызовы функций без определения (id есть в fo_rel.js, но нет в fo.js)
@@ -40,7 +55,7 @@ trace_gen.py — детерминированный генератор трас�
 
 Модуль — библиотека; CLI — scripts/akvs-trace.py. Интерфейс:
 
-    load_static(dir) -> StaticData        чтение fo.js / fo_rel.js / fo_branch_rel.js
+    load_static(dir) -> StaticData        чтение fo.js / fo_rel.js / fo_branch_rel.js / branch.js
     GenConfig                             параметры; единственный источник флагов
                                           CLI (add_arguments / from_args / from_dict)
     write_trace(static, cfg, path) -> stats   потоково, атомарно, с самопроверкой
@@ -60,7 +75,7 @@ import re
 from dataclasses import asdict, dataclass, field, fields
 
 
-GENERATOR_VERSION = "3"
+GENERATOR_VERSION = "5"
 
 LINE_RE = re.compile(r"^(\d+:\d+):([fb]):([io])$")
 ID_FIND = re.compile(r"\d+:\d+")
@@ -105,11 +120,24 @@ def _loads_jsonish(rhs, source):
         return json.loads(s)
     except ValueError:
         pass
+    try:
+        # после значения идут другие присваивания (fo_branch_rel.js сервера:
+        # «...}]; akvs_fo_branch_undefined_rel = {};») — берём первое
+        return json.JSONDecoder().raw_decode(s)[0]
+    except ValueError:
+        pass
     s2 = re.sub(r",(\s*[}\]])", r"\1", s)
     try:
         return json.loads(s2)
     except ValueError as e:
         raise AkvsDataError("{}: не удалось разобрать данные как JSON: {}".format(source, e))
+
+
+def _unwrap(data):
+    """Сервер АК-ВС пишет объект в обёртке-списке: akvs_fo=[{...}]."""
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        return data[0]
+    return data
 
 
 def _load_functions(path):
@@ -120,7 +148,7 @@ def _load_functions(path):
     """
     text = _read_text(path)
     try:
-        data = _loads_jsonish(_strip_assignment(text), path)
+        data = _unwrap(_loads_jsonish(_strip_assignment(text), path))
     except AkvsDataError:
         data = None
     ids = []
@@ -150,7 +178,7 @@ def _load_relations(path):
     """
     text = _read_text(path)
     try:
-        data = _loads_jsonish(_strip_assignment(text), path)
+        data = _unwrap(_loads_jsonish(_strip_assignment(text), path))
     except AkvsDataError:
         data = None
     rel = {}
@@ -179,27 +207,96 @@ def _load_relations(path):
     return rel
 
 
+def _load_branches(path):
+    """Ветви сервера из branch.js: {id: вид} (if, foreach, catch, ...)."""
+    data = _unwrap(_loads_jsonish(_strip_assignment(_read_text(path)), path))
+    if not isinstance(data, dict):
+        raise AkvsDataError("{}: ожидается объект ветвей".format(path))
+    out = {}
+    for k, v in data.items():
+        k = str(k)
+        if ID_FULL.match(k):
+            out[k] = str(v.get("n", "")) if isinstance(v, dict) else ""
+    return out
+
+
+def _load_blocks(path):
+    """id базовых блоков из bb.js (ключи объекта)."""
+    data = _unwrap(_loads_jsonish(_strip_assignment(_read_text(path)), path))
+    if not isinstance(data, dict):
+        raise AkvsDataError("{}: ожидается объект блоков".format(path))
+    return {str(k) for k in data if ID_FULL.match(str(k))}
+
+
+def _next_id(obj):
+    f, n = obj.split(":")
+    return "{}:{}".format(f, int(n) + 1)
+
+
+def expected_blocks(static, hit_f, hit_b):
+    """Блоки, которые сервер засчитает по пройденным функциям и ветвям.
+
+    Датчиков на блоки сервер не ставит, покрытие блоков он выводит из
+    событий f/b (восстановлено по стенду 2026-12-13, NPUR.21001: совпало
+    4830 из 4844, ещё ~6% предсказанных под if/catch сервер не засчитал):
+    первый блок пройденной функции (fo_bb_rel.js) и блок «id ветви + 1» —
+    первый блок тела пройденной ветви. Блок после ветви и else-блоки не
+    засчитываются. Блоки сервер строит только для PHP.
+    """
+    out = set()
+    for f in hit_f:
+        b = static.fn_first_block.get(f)
+        if b is not None:
+            out.add(b)
+    for br in hit_b:
+        b = _next_id(br)
+        if b in static.blocks:
+            out.add(b)
+    return out
+
+
 @dataclass
 class StaticData:
     """Выгрузка статического этапа: всё, что генератору нужно знать о проекте.
 
     fn_ids     — id функций из fo.js (порядок файла, без дубликатов);
     fo_rel     — {caller: [callee, ...]} из fo_rel.js ({} — файла нет);
-    branch_map — {функция: [ветвь, ...]} из fo_branch_rel.js ({} — файла нет);
+    branch_map — связи fo_branch_rel.js ({} — файла нет). Это дерево:
+                 функция -> ветви, ветвь -> вложенные ветви и вызываемые
+                 в ней функции; плоский формат (только функция -> ветви) —
+                 частный случай;
+    branches   — {ветвь: вид} из branch.js ({} — файла нет: тогда ветвью
+                 считается любой id связей, которого нет в fo.js);
+    blocks     — id базовых блоков из bb.js (пусто — файла нет);
+    fn_first_block — {функция: её первый блок} из fo_bb_rel.js;
     warnings   — что не нашлось при загрузке (для вывода пользователю).
+
+    Блоки на трассу не влияют — только на оценку в статистике
+    (expected_blocks).
     """
     fn_ids: list
     fo_rel: dict = field(default_factory=dict)
     branch_map: dict = field(default_factory=dict)
+    branches: dict = field(default_factory=dict)
+    blocks: set = field(default_factory=set)
+    fn_first_block: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
 
     @property
     def branch_ids(self):
-        return {b for v in self.branch_map.values() for b in v}
+        """Все ветви сервера (знаменатель «от всех на сервере»)."""
+        if self.branches:
+            return set(self.branches)
+        fns = set(self.fn_ids)
+        ids = set(self.branch_map)
+        for v in self.branch_map.values():
+            ids.update(v)
+        return ids - fns
 
 
 def load_static(static_dir):
-    """Читает fo.js / fo_rel.js / fo_branch_rel.js из каталога статики.
+    """Читает fo.js / fo_rel.js / fo_branch_rel.js / branch.js (и bb.js /
+    fo_bb_rel.js — для оценки покрытия блоков) из каталога статики.
 
     fo.js обязателен (нет файла или в нём нет ни одного id — AkvsDataError),
     без остальных трасса строится без вызовов / без ветвей (warnings).
@@ -220,6 +317,14 @@ def load_static(static_dir):
         static.branch_map = _load_relations(br_path)
     else:
         static.warnings.append("{} не найден — трасса без ветвей".format(br_path))
+    kinds_path = os.path.join(static_dir, "branch.js")
+    if os.path.isfile(kinds_path):
+        static.branches = _load_branches(kinds_path)
+    bb_path = os.path.join(static_dir, "bb.js")
+    fo_bb_path = os.path.join(static_dir, "fo_bb_rel.js")
+    if os.path.isfile(bb_path) and os.path.isfile(fo_bb_path):
+        static.blocks = _load_blocks(bb_path)
+        static.fn_first_block = {f: v[0] for f, v in _load_relations(fo_bb_path).items() if v}
     return static
 
 
@@ -259,12 +364,13 @@ class GenConfig:
                               "(фактический пишется в статистику)", "seed")
     coverage_functions: float = _p(0.95, "целевое покрытие функций 0..1")
     coverage_branches: float = _p(0.93, "целевое покрытие ветвей 0..1")
+    coverage_calls: float = _p(0.90, "целевое покрытие связей вызовов 0..1 (от связей "
+                                     "между пройденными функциями и ветвями)")
     runs: int = _p(5, "сценарных прогонов (если не задан --target-events)", "pos")
     max_depth: int = _p(64, "предохранитель вложенности вызовов", "pos")
-    max_repeats: int = _p(4, "макс. повторов ветви за вызов функции (циклы)", "pos")
+    max_repeats: int = _p(4, "макс. повторов цикла (foreach/for/while) за проход", "pos")
     child_skip: float = _p(0.25, "вероятность пропуска вызова в конкретном прогоне")
-    call_in_branch: float = _p(0.3, "вероятность вызова внутри предшествующей ветви")
-    loop_repeat: float = _p(0.35, "вероятность повторного срабатывания ветви")
+    loop_repeat: float = _p(0.35, "вероятность ещё одной итерации цикла")
     branch_take: float = _p(0.5, "доля ветвей функции за один её вызов")
     root_coverage: float = _p(1.0, "покрытие точек входа 0..1")
     depth_decay: float = _p(0.97, "затухание покрытия с глубиной вызова")
@@ -273,7 +379,10 @@ class GenConfig:
                                   "добор покрытия в него не входит", "pos")
     target_events: int = _p(0, "целевой объём трассы в событиях; 0 — по --runs", "nonneg")
     rare_penalty: float = _p(0.3, "штраф покрытию редко вызываемых функций")
-    error_penalty: float = _p(0.5, "штраф покрытию боковых веток-обработчиков")
+    error_penalty: float = _p(0.5, "штраф покрытию боковых веток-обработчиков и catch")
+    unbound_branches: bool = _p(True, "выводить ветви, не привязанные сервером ни к "
+                                      "одной функции, отдельными прогонами вне функций "
+                                      "(доля coverage_branches)", "flag")
     seed_source: str = field(default="explicit", init=False)
 
     def __post_init__(self):
@@ -294,6 +403,13 @@ class GenConfig:
                 continue
             kind = f.metadata["kind"]
             default = defaults.get(f.name, f.default)
+            if kind == "flag":
+                group.add_argument(
+                    "--" + f.name.replace("_", "-"), action=argparse.BooleanOptionalAction,
+                    default=argparse.SUPPRESS if suppress else default,
+                    help="{} (default: {})".format(
+                        f.metadata["help"], "да" if default else "нет"))
+                continue
             typ = seed_arg if kind == "seed" else (float if kind == "prob" else int)
             shown = "random" if default is None else default
             group.add_argument(
@@ -346,6 +462,10 @@ class GenConfig:
                 if v is not None and (not isinstance(v, int) or v < 0):
                     errors.append("seed = {} должно быть целым >= 0".format(v))
                 continue
+            if kind == "flag":
+                if not isinstance(v, bool):
+                    errors.append("{} = {!r} должно быть true/false".format(f.name, v))
+                continue
             if not isinstance(v, (int, float)) or isinstance(v, bool):
                 errors.append("{} = {!r} должно быть числом".format(f.name, v))
             elif kind == "prob" and not (0.0 <= v <= 1.0):
@@ -368,61 +488,138 @@ def _id_key(ident):
     return (int(a), int(b))
 
 
-def _normalize_branch_map(fn_ids, branch_map):
-    """Ветви только известных функций, каждая ветвь — у одного владельца.
+_LOOP_KINDS = frozenset(("foreach", "for", "while", "for-in", "for-of", "do", "do-while"))
+_RARE_KINDS = frozenset(("catch",))
 
-    Ветви ключей, которых нет в fo.js, в трассу попасть не могут (нет спана
-    функции-владельца) и в знаменатель покрытия не идут. Ветвь, указанная у
-    нескольких функций, остаётся у первой по порядку fo.js. Список ветвей
-    функции упорядочен по <файл>:<строка> (порядок текста программы).
-    Возвращает (map, orphan_branches, duplicate_branches).
+
+class _Tree(object):
+    """Дерево fo_branch_rel.js, приведённое к виду, удобному генератору.
+
+    kids[узел]   — ветви, вложенные в функцию или ветвь (по <файл>:<строка>);
+    calls[ветвь] — функции из fo.js, вызываемые внутри ветви;
+    body[функция]— вызовы в теле функции вне её ветвей: fo_rel.js минус то,
+                   что сервер относит к ветвям этой функции (плюс редкие
+                   связи функция -> функция в самом fo_branch_rel.js);
+    children[ф]  — все вызовы функции (тело и ветви) — граф вызовов;
+    owner[ветвь] — функция, в поддереве которой ветвь;
+    kind[ветвь]  — вид из branch.js ('' — неизвестен).
+
+    У ветви один родитель: повтор (ветвь у второго родителя) отбрасывается и
+    считается в duplicate. Ветви, недостижимые ни от одной функции, — unbound
+    (сервер их ни к чему не привязал). Связь на id, которого нет ни в fo.js,
+    ни среди ветвей, — unknown.
     """
-    known = set(fn_ids)
-    out = {}
-    seen = set()
-    dup = 0
-    for fn in fn_ids:
-        lst = []
-        for br in branch_map.get(fn, ()):
-            if br in seen:
-                dup += 1
-                continue
-            seen.add(br)
-            lst.append(br)
-        if lst:
-            lst.sort(key=_id_key)
-            out[fn] = lst
-    orphan = 0
-    for k, v in branch_map.items():
-        if k not in known:
-            orphan += len(v)
-    return out, orphan, dup
+
+    def __init__(self, static):
+        fn_ids = static.fn_ids
+        fset = set(fn_ids)
+        bset = static.branch_ids
+        rel = static.branch_map
+        kinds = static.branches
+        self.kids = {}
+        self.calls = {}
+        self.owner = {}
+        self.kind = {}
+        self.duplicate = 0
+        self.unknown = 0
+        extra = {}
+        for k, v in rel.items():
+            for x in v:
+                if x not in fset and x not in bset:
+                    self.unknown += 1
+        for fn in fn_ids:
+            stack = [fn]
+            while stack:
+                node = stack.pop()
+                kids = []
+                for x in rel.get(node, ()):
+                    if x in fset:
+                        if node == fn:
+                            extra.setdefault(fn, []).append(x)
+                        else:
+                            self.calls.setdefault(node, []).append(x)
+                    elif x in bset:
+                        if x in self.owner or x in fset:
+                            self.duplicate += 1
+                            continue
+                        self.owner[x] = fn
+                        self.kind[x] = kinds.get(x, "")
+                        kids.append(x)
+                if kids:
+                    kids.sort(key=_id_key)
+                    self.kids[node] = kids
+                    stack.extend(kids)
+        self.parent = {}
+        for node, kids in self.kids.items():
+            for k in kids:
+                self.parent[k] = node
+        self.unbound_ids = sorted((b for b in bset if b not in self.owner), key=_id_key)
+        self.unbound = len(self.unbound_ids)
+        self.server = len(bset)
+        # вызовы из ветвей — по функции-владельцу
+        in_branches = {}
+        for br, callees in self.calls.items():
+            in_branches.setdefault(self.owner[br], set()).update(callees)
+        self.body = {}
+        self.children = {}
+        self.undefined_calls = 0
+        for fn in fn_ids:
+            body = []
+            for c in static.fo_rel.get(fn, ()):
+                if c not in fset:
+                    self.undefined_calls += 1
+                elif c not in body and c not in in_branches.get(fn, ()):
+                    body.append(c)
+            for c in extra.get(fn, ()):
+                if c not in body:
+                    body.append(c)
+            allc = []
+            for c in list(static.fo_rel.get(fn, ())) + extra.get(fn, []):
+                if c in fset and c not in allc:
+                    allc.append(c)
+            for c in sorted(in_branches.get(fn, ()), key=_id_key):
+                if c not in allc:
+                    allc.append(c)
+            if body:
+                self.body[fn] = body
+            if allc or fn in static.fo_rel:
+                self.children[fn] = allc
+
+    def unified(self):
+        """Общий граф функций и ветвей: функция -> её ветви верхнего уровня и
+        вызовы в теле, ветвь -> вложенные ветви и вызовы в ней."""
+        g = {}
+        for fn, body in self.body.items():
+            g[fn] = list(body)
+        for node, kids in self.kids.items():
+            g.setdefault(node, []).extend(kids)
+        for br, callees in self.calls.items():
+            g.setdefault(br, []).extend(callees)
+        return g
+
+    def call_edges(self):
+        """Связи вызовов: (функция, вызов в теле) и (ветвь, вызов в ней) —
+        в порядке fo.js / <файл>:<строка> ветви."""
+        out = []
+        for fn, body in self.body.items():
+            out.extend((fn, c) for c in body)
+        for br in sorted(self.calls, key=_id_key):
+            out.extend((br, c) for c in self.calls[br])
+        return out
+
+    def path_down(self, br):
+        """Ветви от верхнего уровня функции-владельца до br включительно."""
+        parent = self.parent
+        chain = [br]
+        fn = self.owner[br]
+        while parent[chain[-1]] != fn:
+            chain.append(parent[chain[-1]])
+        chain.reverse()
+        return chain
 
 
-def _build_graph(fn_ids, fo_rel):
-    """Граф вызовов по известным функциям.
-
-    Возвращает (children, roots, undefined_calls):
-      children  — {caller: [callee, ...]} только по id из fo.js;
-      roots     — функции, которых никто не вызывает (точки входа);
-      undefined_calls — вызовы id, которых нет в fo.js (неопределённые ФО:
-                        датчики на них не ставятся, в трассу не попадают).
-    """
-    known = set(fn_ids)
-    children = {}
-    undefined_calls = 0
-    for caller in fn_ids:
-        callees = fo_rel.get(caller)
-        if not callees:
-            continue
-        lst = []
-        for c in callees:
-            if c in known:
-                if c not in lst:
-                    lst.append(c)
-            else:
-                undefined_calls += 1
-        children[caller] = lst
+def _roots(fn_ids, children):
+    """Точки входа: функции, которых никто не вызывает (тело или ветви)."""
     called = set()
     for lst in children.values():
         called.update(lst)
@@ -430,7 +627,7 @@ def _build_graph(fn_ids, fo_rel):
     if not roots:
         # граф — один сплошной цикл: условно считаем входом первую функцию
         roots = [fn_ids[0]]
-    return children, roots, undefined_calls
+    return roots
 
 
 # -----------------------------------------------------------------------------
@@ -590,7 +787,7 @@ def _weighted_order(items, weights, rng):
 
 
 def _select_covered(fn_ids, roots, children, target, rng, weights,
-                   root_p=1.0):
+                   root_p=1.0, cost=None):
     """Множество покрытых функций: графовое исключение до цели target.
 
     Точки входа покрываются с вероятностью root_p (хотя бы одна — всегда);
@@ -600,7 +797,8 @@ def _select_covered(fn_ids, roots, children, target, rng, weights,
     отрезает от точек входа никакую другую покрытую — функция, являющаяся
     единственным путём / единственным вызывающим покрытой, не исключается.
     Кандидаты выбираются взвешенно (weights: глубокие, редкие, боковые —
-    чаще). Исключение идёт пачками с пересчётом доминаторов; пачка, после
+    чаще); при заданном cost ({функция: число её ветвей}) — сначала с
+    меньшим cost, взвешенно внутри одного cost. Исключение идёт пачками с пересчётом доминаторов; пачка, после
     которой что-то стало недостижимым, урезается до одной функции (одиночное
     исключение листа дерева доминаторов безопасно всегда).
     Возвращает (covered, covered_roots).
@@ -627,6 +825,8 @@ def _select_covered(fn_ids, roots, children, target, rng, weights,
         if not cands:
             break
         ranked = _weighted_order(cands, weights, rng)
+        if cost:
+            ranked.sort(key=lambda f: cost.get(f, 0))
         batch = max(1, min(need, len(cands) // 8))
         picked = []
         touched = set()
@@ -651,24 +851,42 @@ def _select_covered(fn_ids, roots, children, target, rng, weights,
     return covered, croots
 
 
-def _choose_branches(covered, branch_map, target, rng, weights):
-    """Начальный набор покрытых ветвей (только покрытых функций).
+def _branch_weight(br, tree, weights, cfg):
+    """Вес исключения ветви: вес функции-владельца; catch — как боковая
+    ветка-обработчик (множитель 1 - error_penalty к «остаться покрытой»)."""
+    w = weights.get(tree.owner[br], 1.0)
+    if tree.kind.get(br) in _RARE_KINDS:
+        w = 1.0 - (1.0 - w) * (1.0 - cfg.error_penalty)
+    return min(1.0, max(1e-3, w))
 
-    Если ветвей покрытых функций больше цели target, лишние исключаются
-    взвешенно по весу функции-владельца: ветви глубоких, редких и боковых
-    (обработка ошибок) функций — чаще, магистрального потока — реже.
+
+def _choose_branches(covered, tree, target, rng, weights, cfg):
+    """Начальный набор покрытых ветвей (только ветви покрытых функций).
+
+    Если таких ветвей больше цели target, лишние исключаются взвешенно
+    (_branch_weight: ветви глубоких, редких и боковых функций и catch —
+    чаще). Исключается только ветвь без оставшихся вложенных: вложенная
+    ветвь покрыта лишь вместе с родителем.
     """
-    cands = []
-    bw = {}
-    for fn in sorted(covered, key=_id_key):
-        w = weights.get(fn, 1.0)
-        for br in branch_map.get(fn, ()):
-            cands.append(br)
-            bw[br] = w
+    cands = [br for br in sorted(tree.owner, key=_id_key) if tree.owner[br] in covered]
     if len(cands) <= target:
         return set(cands)
+    bw = {br: _branch_weight(br, tree, weights, cfg) for br in cands}
     ranked = _weighted_order(cands, bw, rng)
-    return set(ranked[len(cands) - target:])
+    chosen = set(cands)
+    need = len(cands) - target
+    while need > 0:
+        progress = False
+        for br in ranked:
+            if need <= 0:
+                break
+            if br in chosen and not any(k in chosen for k in tree.kids.get(br, ())):
+                chosen.discard(br)
+                need -= 1
+                progress = True
+        if not progress:
+            break
+    return chosen
 
 
 # -----------------------------------------------------------------------------
@@ -693,6 +911,12 @@ class _TraceSink(object):
         self.count = 0
         self.hit_f = set()
         self.hit_b = set()
+        # связи по вложенности: (родитель, вызванная функция) и
+        # (ближайшая функция вверх по стеку, вызванная функция)
+        self.hit_calls = set()
+        self.hit_fo = set()
+        self._stack = []
+        self._fstack = []
 
     def emit(self, obj, kind, io):
         ln = obj + ":" + kind + ":" + io
@@ -700,8 +924,17 @@ class _TraceSink(object):
         if io == "i":
             if kind == "f":
                 self.hit_f.add(obj)
+                if self._stack:
+                    self.hit_calls.add((self._stack[-1], obj))
+                    self.hit_fo.add((self._fstack[-1], obj))
+                self._fstack.append(obj)
             else:
                 self.hit_b.add(obj)
+            self._stack.append(obj)
+        else:
+            self._stack.pop()
+            if kind == "f":
+                self._fstack.pop()
         if self.validator is not None:
             self.validator.feed_parts(obj, kind, io)
         if self.stream is None:
@@ -718,36 +951,43 @@ class _TraceSink(object):
             self._buf = []
 
 
-def _next_call(events, start):
-    for j in range(start, len(events)):
-        if events[j][2] == "call":
-            return j
-    return None
+def _sample_branches(node, is_fn, covered_branches, tree, cfg, rng):
+    """Ветви одного прохода узла (функции или ветви): подмножество покрытых.
 
-
-def _sample_branches(fn, covered_branches, branch_map, cfg, rng):
-    """Ветви одного вызова функции: случайное подмножество покрытых.
-
-    Реальный вызов проходит один путь, а не все ветви сразу, поэтому за раз
-    берётся каждая ветвь с вероятностью branch_take (взаимоисключающие ветви
-    систематически не встречаются в одном спане). Если функция имеет
-    покрытые ветви, хотя бы одна выбирается всегда (какой-то путь да берётся).
-    Возвращает set; порядок эмиссии — по <файл>:<строка>.
+    Реальный проход идёт одним путём, а не по всем ветвям сразу, поэтому
+    каждая ветвь берётся с вероятностью branch_take (catch — реже, с
+    множителем 1 - error_penalty). У функции с покрытыми ветвями хотя бы
+    одна берётся всегда (какой-то путь да берётся).
     """
-    cands = [br for br in branch_map.get(fn, ()) if br in covered_branches]
+    cands = [br for br in tree.kids.get(node, ()) if br in covered_branches]
     if not cands:
         return set()
     chosen = set()
     for br in cands:
-        if rng.random() < cfg.branch_take:
+        p = cfg.branch_take
+        if tree.kind.get(br) in _RARE_KINDS:
+            p *= 1.0 - cfg.error_penalty
+        if rng.random() < p:
             chosen.add(br)
-    if not chosen:
+    if not chosen and is_fn:
         chosen.add(cands[rng.randrange(len(cands))])
     return chosen
 
 
+def _repeats(br, tree, cfg, rng):
+    """Число проходов ветви подряд: циклы повторяются, остальное — один раз.
+    Вид неизвестен (нет branch.js) — повторы разрешены, как раньше."""
+    kind = tree.kind.get(br, "")
+    if kind and kind not in _LOOP_KINDS:
+        return 1
+    reps = 1
+    while reps < cfg.max_repeats and rng.random() < cfg.loop_repeat:
+        reps += 1
+    return reps
+
+
 def _emit_call(ch, depth, ctx):
-    """Вызов ребёнка с предохранителями.
+    """Вызов функции с предохранителями.
 
     Без них трасса растёт экспоненциально: на рекурсии с ветвлением
     (a -> {b, c}, b -> a, c -> a) — в разы на каждый уровень max_depth,
@@ -772,7 +1012,7 @@ def _emit_call(ch, depth, ctx):
         return
     active[ch] = n + 1
     try:
-        _emit_span(ch, depth + 1, ctx)
+        _emit_node(ch, "f", depth + 1, ctx)
     finally:
         if n:
             active[ch] = n
@@ -780,51 +1020,38 @@ def _emit_call(ch, depth, ctx):
             del active[ch]
 
 
-def _emit_span(fn, depth, ctx):
-    """Спан функции: f:i, ветви и вызовы детей по <файл>:<строка>, f:o.
+def _emit_node(node, kind, depth, ctx):
+    """Спан функции (kind 'f') или ветви ('b'): вход, вложенные ветви и
+    вызовы по <файл>:<строка>, выход.
 
-    Часть вызовов уходит внутрь предшествующей ветви (call_in_branch) — как
-    при реальном выполнении, когда вызов находится в теле if/цикла; порядок
-    по строкам при этом сохраняется (вызов идёт сразу после b:i).
+    В функции — её ветви верхнего уровня и вызовы тела; в ветви — вложенные
+    ветви и вызовы, которые сервер относит к этой ветви. Вызовы берутся
+    только покрытых функций и пропускаются с вероятностью child_skip.
+    Цикл проходится повторно (_repeats), каждый раз своим путём.
     """
     sink = ctx["sink"]
     rng = ctx["rng"]
     cfg = ctx["cfg"]
     key = ctx["key"]
-    children = ctx["children"]
+    tree = ctx["tree"]
     covered = ctx["covered"]
-    branch_map = ctx["branch_map"]
-    covered_branches = ctx["covered_branches"]
-
-    sink.emit(fn, "f", "i")
+    sink.emit(node, kind, "i")
     events = []
-    sampled = _sample_branches(fn, covered_branches, branch_map, cfg, rng)
-    for br in branch_map.get(fn, ()):
-        if br in sampled:
-            reps = 1
-            while reps < cfg.max_repeats and rng.random() < cfg.loop_repeat:
-                reps += 1
-            events.append((key[br], 0, "br", br, reps))
-    for ch in children.get(fn, ()):
+    sampled = _sample_branches(node, kind == "f", ctx["covered_branches"], tree, cfg, rng)
+    for br in sorted(sampled, key=_id_key):
+        events.append((key[br], 0, br, _repeats(br, tree, cfg, rng)))
+    callees = tree.body.get(node, ()) if kind == "f" else tree.calls.get(node, ())
+    for ch in callees:
         if ch in covered and rng.random() >= cfg.child_skip:
-            events.append((key[ch], 1, "call", ch, 1))
+            events.append((key[ch], 1, ch, 0))
     events.sort()
-
-    i = 0
-    while i < len(events):
-        _k, _o, kind, obj, reps = events[i]
-        if kind == "br":
+    for _k, order, obj, reps in events:
+        if order == 0:
             for _ in range(reps):
-                sink.emit(obj, "b", "i")
-                j = _next_call(events, i + 1)
-                if j == i + 1 and rng.random() < cfg.call_in_branch:
-                    call_ev = events.pop(j)
-                    _emit_call(call_ev[3], depth, ctx)
-                sink.emit(obj, "b", "o")
+                _emit_node(obj, "b", depth, ctx)
         else:
             _emit_call(obj, depth, ctx)
-        i += 1
-    sink.emit(fn, "f", "o")
+    sink.emit(node, kind, "o")
 
 
 def _bfs_tree(roots, children):
@@ -872,37 +1099,43 @@ def _subgraph(children, nodes):
     return sub
 
 
-def _emit_force_run(chain, force_branches, sink, branch_map, covered_branches,
-                    cfg, rng, key):
-    """Принудительный прогон по цепочке вызовов (добор покрытия).
+def _emit_plain(br, sink, tree, pool, cfg, rng):
+    """Ветвь без вызовов: вход, вложенные ветви из pool (выборка), выход."""
+    sink.emit(br, "b", "i")
+    for k in sorted(_sample_branches(br, False, pool, tree, cfg, rng), key=_id_key):
+        _emit_plain(k, sink, tree, pool, cfg, rng)
+    sink.emit(br, "b", "o")
 
-    Итеративно (цепочка может быть длинной): спаны вложены друг в друга.
-    В каждом спане — случайное подмножество ветвей из covered_branches (как
-    обычный вызов), плюс принудительно добираемые. Порядок по
-    <файл>:<строка>: ветви выше следующего вызова цепочки идут до него,
-    ниже — после его f:o.
+
+def _emit_force_run(chain, sink, tree, pool, cfg, rng, key):
+    """Принудительный прогон по цепочке узлов общего графа (добор покрытия).
+
+    chain — функции и ветви от точки входа: каждый следующий узел вложен в
+    предыдущий (вызов в теле или в ветви, вложенная ветвь). Итеративно
+    (цепочка может быть длинной). В каждом узле — ещё выборка его ветвей из
+    pool без вызовов (как обычный проход); порядок по <файл>:<строка>:
+    ветви выше следующего узла цепочки идут до него, ниже — после его выхода.
     """
-    fb = set(force_branches)
     tails = []
-    for idx, fn in enumerate(chain):
-        sink.emit(fn, "f", "i")
-        chosen = _sample_branches(fn, covered_branches, branch_map, cfg, rng)
-        chosen |= fb
-        nxt = key[chain[idx + 1]] if idx + 1 < len(chain) else None
+    kinds = []
+    for idx, node in enumerate(chain):
+        kind = "b" if node in tree.owner else "f"
+        kinds.append(kind)
+        sink.emit(node, kind, "i")
+        nxt = chain[idx + 1] if idx + 1 < len(chain) else None
+        chosen = _sample_branches(node, kind == "f", pool, tree, cfg, rng)
+        chosen.discard(nxt)
         post = []
-        for br in branch_map.get(fn, ()):
-            if br in chosen:
-                if nxt is not None and key[br] > nxt:
-                    post.append(br)
-                else:
-                    sink.emit(br, "b", "i")
-                    sink.emit(br, "b", "o")
+        for br in sorted(chosen, key=_id_key):
+            if nxt is not None and key[br] > key[nxt]:
+                post.append(br)
+            else:
+                _emit_plain(br, sink, tree, pool, cfg, rng)
         tails.append(post)
     for idx in range(len(chain) - 1, -1, -1):
         for br in tails[idx]:
-            sink.emit(br, "b", "i")
-            sink.emit(br, "b", "o")
-        sink.emit(chain[idx], "f", "o")
+            _emit_plain(br, sink, tree, pool, cfg, rng)
+        sink.emit(chain[idx], kinds[idx], "o")
 
 
 def _target(p, total):
@@ -922,19 +1155,19 @@ def _generate(static, cfg, sink):
     cfg.resolve_seed()
     rng = random.Random(cfg.seed)
     fn_ids = static.fn_ids
-    fo_rel = static.fo_rel
-    branch_map, orphan_b, dup_b = _normalize_branch_map(fn_ids, static.branch_map)
+    tree = _Tree(static)
+    children = tree.children
+    graph = tree.unified()
     key = {}
     for f in fn_ids:
         key[f] = _id_key(f)
-    for lst in branch_map.values():
-        for br in lst:
-            key[br] = _id_key(br)
+    for br in tree.owner:
+        key[br] = _id_key(br)
     total_f = len(fn_ids)
-    total_b = sum(len(v) for v in branch_map.values())
+    total_b = len(tree.owner)
     fn_target = _target(cfg.coverage_functions, total_f)
     br_target = _target(cfg.coverage_branches, total_b)
-    children, roots, undefined_calls = _build_graph(fn_ids, fo_rel)
+    roots = _roots(fn_ids, children) if total_f else []
     covered = set()
     covered_branches = set()
     side = set()
@@ -951,14 +1184,22 @@ def _generate(static, cfg, sink):
 
     if total_f:
         weights, side = _graph_weights(fn_ids, roots, children, cfg)
+        # Исключая функцию, теряем все её ветви и все связи вызовов к ней:
+        # сначала исключаются функции с меньшей суммой ветвей и вызывающих
+        # мест, иначе цели по ветвям и вызовам недостижимы (и функция,
+        # вызываемая из десятков выполненных мест, «ни разу не вызвана»).
+        owned = {}
+        for br, fn in tree.owner.items():
+            owned[fn] = owned.get(fn, 0) + 1
+        for _p, fn in tree.call_edges():
+            owned[fn] = owned.get(fn, 0) + 1
         covered, covered_roots = _select_covered(fn_ids, roots, children,
                                                 fn_target, rng, weights,
-                                                root_p=cfg.root_coverage)
-        covered_branches = _choose_branches(covered, branch_map, br_target,
-                                           rng, weights)
+                                                root_p=cfg.root_coverage,
+                                                cost=owned)
+        covered_branches = _choose_branches(covered, tree, br_target, rng, weights, cfg)
         ctx = {"sink": sink, "rng": rng, "cfg": cfg, "key": key,
-               "children": children, "covered": covered,
-               "branch_map": branch_map,
+               "tree": tree, "covered": covered,
                "covered_branches": covered_branches,
                "active": {}, "budget_hit": False, "limit": stop_at}
         # Сценарные прогоны: runs штук, а с target_events — пока объём
@@ -974,27 +1215,30 @@ def _generate(static, cfg, sink):
                 break
             root = covered_roots[rng.randrange(len(covered_roots))]
             ctx["active"][root] = 1
-            _emit_span(root, 0, ctx)
+            _emit_node(root, "f", 0, ctx)
             del ctx["active"][root]
             runs_done += 1
         budget_hit = ctx["budget_hit"]
 
-        def force(chain, fbr, cov_br):
-            _emit_force_run(chain, fbr, sink, branch_map, cov_br, cfg, rng, key)
+        def force(chain, pool):
+            _emit_force_run(chain, sink, tree, pool, cfg, rng, key)
 
         # Точки входа покрываются всегда (root_coverage), независимо от цели:
         # реальный запуск выполняет все точки входа, даже если целевое
         # покрытие функций уже набрано без них.
         for r0 in covered_roots:
             if r0 not in hit_f:
-                force([r0], (), covered_branches)
+                force([r0], covered_branches)
                 fix_runs += 1
 
-        # Добор покрытия функций. Сначала — выбранные покрытыми, но не
-        # попавшие в сценарные прогоны (child_skip, бюджет): путь только по
-        # покрытым функциям, графовый выбор не нарушается.
+        # Добор покрытия функций. Цепочка идёт по общему графу: функция,
+        # вызываемая только из ветви, достигается через эту ветвь. Сначала —
+        # выбранные покрытыми, но не попавшие в сценарные прогоны (child_skip,
+        # бюджет): путь по покрытым функциям и выбранным ветвям, иначе — по
+        # покрытым функциям и любым их ветвям.
         if len(hit_f) < fn_target:
-            prev_cov = _bfs_tree(covered_roots, _subgraph(children, covered))
+            prev_sel = _bfs_tree(covered_roots, _subgraph(graph, covered | covered_branches))
+            prev_any = None
             missing = [f for f in fn_ids if f in covered and f not in hit_f]
             rng.shuffle(missing)
             for fn in missing:
@@ -1002,10 +1246,15 @@ def _generate(static, cfg, sink):
                     break
                 if fn in hit_f:
                     continue
-                chain = _path_to(prev_cov, fn)
+                chain = _path_to(prev_sel, fn)
+                if chain is None:
+                    if prev_any is None:
+                        nodes = covered | {b for b in tree.owner if tree.owner[b] in covered}
+                        prev_any = _bfs_tree(covered_roots, _subgraph(graph, nodes))
+                    chain = _path_to(prev_any, fn)
                 if chain is None:
                     continue
-                force(chain, (), covered_branches)
+                force(chain, covered_branches)
                 fix_runs += 1
 
         # Если и этого мало (root_coverage < 1, недостижимые) — по полному
@@ -1013,7 +1262,7 @@ def _generate(static, cfg, sink):
         # остальные в порядке возрастания числа новых функций в цепочке
         # (минимальный перелёт).
         if len(hit_f) < fn_target:
-            prev = _bfs_tree(roots, children)
+            prev = _bfs_tree(roots, graph)
             missing = [f for f in fn_ids if f not in hit_f]
             rng.shuffle(missing)
             deferred = []
@@ -1026,11 +1275,11 @@ def _generate(static, cfg, sink):
                 if chain is None:
                     unreachable += 1  # недостижим из точек входа
                     continue
-                new = sum(1 for x in chain if x not in hit_f)
+                new = sum(1 for x in chain if x not in hit_f and x not in tree.owner)
                 if new > fn_target - len(hit_f):
                     deferred.append((new, fn, chain))
                     continue
-                force(chain, (), covered_branches)
+                force(chain, covered_branches)
                 fix_runs += 1
             deferred.sort(key=lambda t: t[0])
             for _new, fn, chain in deferred:
@@ -1038,32 +1287,85 @@ def _generate(static, cfg, sink):
                     break
                 if fn in hit_f:
                     continue
-                force(chain, (), covered_branches)
+                force(chain, covered_branches)
                 fix_runs += 1
 
-        # Добор покрытия ветвей: путь строится только по уже покрытым
-        # функциям (покрытие функций не меняется), в спанах берутся только
-        # уже покрытые ветви + добираемая — ровно +1 ветвь за прогон.
+        # Добор покрытия ветвей: путь до функции-владельца — только по уже
+        # пройденным узлам (покрытие функций не меняется), дальше — ветви от
+        # верхнего уровня владельца до добираемой. Родители добираются раньше
+        # вложенных, поэтому обычно это ровно +1 ветвь за прогон; в выборке
+        # спанов — только уже пройденные ветви.
         if len(hit_b) < br_target:
             hit_roots = [r for r in roots if r in hit_f]
-            prev_hit = _bfs_tree(hit_roots, _subgraph(children, hit_f))
+            prev_hit = _bfs_tree(hit_roots, _subgraph(graph, hit_f | hit_b))
+            depth = {}
             cands = []
-            for fn in fn_ids:
-                if fn not in hit_f:
-                    continue
-                for br in branch_map.get(fn, ()):
-                    if br not in hit_b:
-                        cands.append((fn, br))
+            for br in sorted(tree.owner, key=_id_key):
+                if br not in hit_b and tree.owner[br] in hit_f:
+                    cands.append(br)
             rng.shuffle(cands)
-            for fn, br in cands:
+            for br in cands:
+                depth[br] = len(tree.path_down(br))
+            cands.sort(key=depth.get)
+            for br in cands:
                 if len(hit_b) >= br_target:
                     break
-                chain = _path_to(prev_hit, fn) or [fn]
-                force(chain, (br,), set(hit_b))
+                if br in hit_b:
+                    continue
+                fn = tree.owner[br]
+                chain = (_path_to(prev_hit, fn) or [fn]) + tree.path_down(br)
+                force(chain, set(hit_b))
                 covered_branches.add(br)
                 fix_runs += 1
 
+    # Добор связей вызовов: только между уже пройденными узлами (покрытие
+    # функций и ветвей не меняется). Цепочка — путь до функции-владельца
+    # по пройденным узлам, ветви до узла-вызывающего, вызываемая функция.
+    call_edges = tree.call_edges()
+    hit_calls = sink.hit_calls
+    eligible = [(p, c) for p, c in call_edges
+                if c in hit_f and (p in hit_f or p in hit_b)]
+    elig_set = set(eligible)
+    calls_target = _target(cfg.coverage_calls, len(eligible))
+    n_calls = len(elig_set & hit_calls)
+    if n_calls < calls_target:
+        hit_roots = [r for r in roots if r in hit_f]
+        prev_hit = _bfs_tree(hit_roots, _subgraph(graph, hit_f | hit_b))
+        cands = [e for e in eligible if e not in hit_calls]
+        rng.shuffle(cands)
+        pool = set(hit_b)
+        for p, c in cands:
+            if n_calls >= calls_target:
+                break
+            if (p, c) in hit_calls:
+                continue
+            fn = tree.owner.get(p, p)
+            chain = _path_to(prev_hit, fn) or [fn]
+            if p in tree.owner:
+                chain = chain + tree.path_down(p)
+            _emit_force_run(chain + [c], sink, tree, pool, cfg, rng, key)
+            fix_runs += 1
+            n_calls = len(elig_set & hit_calls)
+
+    # Ветви, не привязанные сервером ни к одной функции (эксперимент):
+    # отдельные прогоны вне функций в конце трассы.
+    unbound_hit = 0
+    if cfg.unbound_branches and tree.unbound_ids:
+        n = _target(cfg.coverage_branches, tree.unbound)
+        picked = set(rng.sample(tree.unbound_ids, n))
+        for br in tree.unbound_ids:
+            if br in picked:
+                sink.emit(br, "b", "i")
+                sink.emit(br, "b", "o")
+                unbound_hit += 1
+
     sink.flush()
+    fset = set(fn_ids)
+    fo_pairs = {(f, c) for f, v in static.fo_rel.items() if f in fset
+                for c in v if c in fset}
+    all_branches = static.branch_ids
+    bb_hit = expected_blocks(static, hit_f, hit_b)
+    bb_max = expected_blocks(static, fset, all_branches)
     stats = {
         "functions_total": total_f,
         "functions_target": fn_target,
@@ -1071,9 +1373,24 @@ def _generate(static, cfg, sink):
         "functions_selected": len(covered),
         "branches_total": total_b,
         "branches_target": br_target,
-        "branches_covered": len(hit_b),
+        "branches_covered": len(hit_b) - unbound_hit,
+        "branches_server": tree.server,
+        "branches_unbound": tree.unbound,
+        "branches_unbound_covered": unbound_hit,
+        "calls_total": len(call_edges),
+        "calls_eligible": len(eligible),
+        "calls_target": calls_target,
+        "calls_covered": sum(1 for e in call_edges if e in hit_calls),
+        "fo_rel_total": len(fo_pairs),
+        "fo_rel_covered": len(fo_pairs & sink.hit_fo),
+        "bb_total": len(static.blocks),
+        "bb_covered": len(bb_hit),
+        "bb_ceiling": len(bb_max),
         "coverage_functions": (float(len(hit_f)) / total_f) if total_f else 0.0,
-        "coverage_branches": (float(len(hit_b)) / total_b) if total_b else 0.0,
+        "coverage_branches": (float(len(hit_b) - unbound_hit) / total_b) if total_b else 0.0,
+        "coverage_calls": (float(n_calls) / len(eligible)) if eligible else 0.0,
+        "coverage_branches_server": (float(len(hit_b)) / tree.server) if tree.server else 0.0,
+        "coverage_bb": (float(len(bb_hit)) / len(static.blocks)) if static.blocks else 0.0,
         "events": sink.count,
         "target_events": cfg.target_events,
         "runs": runs_done,
@@ -1081,9 +1398,9 @@ def _generate(static, cfg, sink):
         "unreachable_functions": unreachable,
         "side_functions": len(side),
         "budget_hit": budget_hit,
-        "undefined_calls": undefined_calls,
-        "orphan_branches": orphan_b,
-        "duplicate_branches": dup_b,
+        "undefined_calls": tree.undefined_calls,
+        "unknown_relations": tree.unknown,
+        "duplicate_branches": tree.duplicate,
         "roots": len(roots),
         "seed": cfg.seed,
         "seed_source": cfg.seed_source,
@@ -1122,7 +1439,8 @@ def write_trace(static, cfg, path):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
-    validator = TraceValidator(set(static.fn_ids), static.branch_ids, max_errors=20)
+    validator = TraceValidator(set(static.fn_ids), static.branch_ids, max_errors=20,
+                               allow_top_branches=cfg.unbound_branches)
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             sink = _TraceSink(stream=f, validator=validator)
@@ -1158,10 +1476,12 @@ class TraceValidator(object):
     Проверяет: грамматику строк; баланс i/o (выход закрывает вершину стека
     с тем же id и типом); ветви только внутри спана функции; при переданных
     fn_ids/br_ids — принадлежность id статическим таблицам.
+    allow_top_branches — ветвь вне функции допустима (GenConfig.unbound_branches).
     max_errors — сколько текстов ошибок хранить (error_count считает все).
     """
 
-    def __init__(self, fn_ids=None, br_ids=None, max_errors=None):
+    def __init__(self, fn_ids=None, br_ids=None, max_errors=None, allow_top_branches=False):
+        self.allow_top_branches = allow_top_branches
         self.fset = set(fn_ids) if fn_ids is not None else None
         self.bset = set(br_ids) if br_ids is not None else None
         self.max_errors = max_errors
@@ -1193,7 +1513,7 @@ class TraceValidator(object):
             self._err("строка {}: ветвь {} отсутствует в fo_branch_rel.js".format(lineno, obj))
         stack = self.stack
         if io == "i":
-            if kind == "b" and not self.f_open:
+            if kind == "b" and not self.f_open and not self.allow_top_branches:
                 self._err("строка {}: ветвь {} вне спана функции".format(lineno, obj))
             stack.append((kind, obj))
             if kind == "f":
@@ -1218,23 +1538,24 @@ class TraceValidator(object):
         return self.errors
 
 
-def validate_trace(lines, fn_ids=None, br_ids=None):
+def validate_trace(lines, fn_ids=None, br_ids=None, allow_top_branches=False):
     """Стековая проверка трассы (lines — любой итерируемый объект строк).
     Возвращает список ошибок (пустой = ок)."""
-    v = TraceValidator(fn_ids, br_ids)
+    v = TraceValidator(fn_ids, br_ids, allow_top_branches=allow_top_branches)
     for ln in lines:
         v.feed(ln)
     return v.finish()
 
 
-def validate_file(path, static=None, max_errors=50):
+def validate_file(path, static=None, max_errors=50, allow_top_branches=False):
     """Потоковая проверка файла трассы (со static — ещё и по таблицам id).
 
     Возвращает завершённый TraceValidator: errors (до max_errors текстов),
     error_count (все), lineno (число строк).
     """
     v = TraceValidator(static.fn_ids if static else None,
-                       static.branch_ids if static else None, max_errors=max_errors)
+                       static.branch_ids if static else None, max_errors=max_errors,
+                       allow_top_branches=allow_top_branches)
     for ln in _iter_trace(path):
         v.feed(ln)
     v.finish()
