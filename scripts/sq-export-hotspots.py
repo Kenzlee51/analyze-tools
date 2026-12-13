@@ -67,6 +67,9 @@ SONARQUBE_TOKEN = "squ_2ea978eff3573e01550db66c6959968b8cd498b4"
 
 PAGE_SIZE = 500
 
+# Уровни Severity, включаемые в отчёт (остальные исключаются).
+EXPORT_SEVERITIES = ["CRITICAL"]
+
 RESULTS_DIR    = os.path.join(BASE_DIR, "results")
 LOG_DIR        = os.path.join(BASE_DIR, "logs", "SQ-export")
 SQ_DIR         = os.path.join(BASE_DIR, "SQ")
@@ -323,6 +326,28 @@ def fetch_hotspots(project_key, log):
 
 
 # =============================================================================
+# ФИЛЬТРАЦИЯ ПО SEVERITY
+# =============================================================================
+def get_hotspot_severity(hotspot):
+    """Существующее сопоставление вероятности Hotspot с Severity."""
+    probability = hotspot.get("vulnerabilityProbability", "")
+    if probability == "HIGH":
+        return "CRITICAL"
+    if probability == "MEDIUM":
+        return "MAJOR"
+    return "MINOR"
+
+
+def filter_hotspots(hotspots, log):
+    allowed = set(EXPORT_SEVERITIES)
+    selected = [h for h in hotspots if get_hotspot_severity(h) in allowed]
+    log.info("Severity filter: {}".format(", ".join(EXPORT_SEVERITIES)))
+    log.info("Hotspots fetched: {}, excluded: {}, selected for export: {}".format(
+        len(hotspots), len(hotspots) - len(selected), len(selected)))
+    return selected
+
+
+# =============================================================================
 # ФОРМИРОВАНИЕ XLSX
 # =============================================================================
 def build_xlsx(project_name, project_key, hotspots, output_path, log):
@@ -356,12 +381,7 @@ def build_xlsx(project_name, project_key, hotspots, output_path, log):
 
         probability = h.get("vulnerabilityProbability", "")
 
-        if probability == "HIGH":
-            severity = "CRITICAL"
-        elif probability == "MEDIUM":
-            severity = "MAJOR"
-        else:
-            severity = "MINOR"
+        severity = get_hotspot_severity(h)
 
         row = sanitize_row([
             h.get("ruleKey", ""),
@@ -460,6 +480,7 @@ def process_project(project_name, project_info, db, args, log):
     if len(hotspots) == 0:
         log.info("No hotspots found for project: {}".format(project_name))
 
+    hotspots = filter_hotspots(hotspots, log)
     success = build_xlsx(project_name, project_key, hotspots, output_file, log)
 
     if success:

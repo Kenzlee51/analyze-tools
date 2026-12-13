@@ -365,8 +365,8 @@ def compute_diff(baseline_objs, current_objs):
     for path, b in baseline_objs.items():
         if path in current_objs:
             c = current_objs[path]
-            # Помимо байтов проверяем дату фиксации: копия должна иметь новые mtime.
-            status = "OK" if (b["h"] == c["h"] and b.get("m") == c.get("m")) else "MODIFIED"
+            # Даты фиксации не являются критерием изменения содержимого.
+            status = "OK" if b["h"] == c["h"] else "MODIFIED"
             entries.append({
                 "path": path, "status": status,
                 "exp_h": b["h"], "act_h": c["h"],
@@ -480,10 +480,6 @@ def write_fix202_control_html(out_path, diff_entries, base_label):
         ])
         for i, e in enumerate(items, 1):
             name = os.path.basename(e["path"])
-            if (kind == "modified" and e.get("exp_m") != e.get("act_m")):
-                old_date = datetime.fromtimestamp(e["exp_m"]).strftime("%d.%m.%Y %H:%M:%S") if e.get("exp_m") else "-"
-                new_date = datetime.fromtimestamp(e["act_m"]).strftime("%d.%m.%Y %H:%M:%S") if e.get("act_m") else "-"
-                name += " (дата: {} -> {})".format(old_date, new_date)
             rdir = os.path.dirname(e["path"]).replace("\\", "/").strip("/")
             size = e["act_s"] if e["act_s"] is not None else (e["exp_s"] or 0)
             h1 = (e["exp_h"] or "-").lower()[:8] if kind in ("modified", "deleted") else "-"

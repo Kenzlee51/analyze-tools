@@ -20,6 +20,7 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
     (сгенерирована — с каким seed и покрытием, или подана файлом).
     collect-package.py копирует отчёт в комплект как есть; происхождение
     трассы отражается только пометкой в строке статуса.
+    С --csv в results/PROJ/akvs/ сохраняется и defects.csv от АК-ВС.
 
     Если проект падает на каком-то шаге — с сервера скачивается лог
     (project + лог упавшей стадии) в logs/akvs/PROJ/serverlog/, ошибка
@@ -57,13 +58,15 @@ akvs-analyze.py — Анализ проектов через АК-ВС (REST-cli
     --coverage-functions, --coverage-branches, --runs, --max-depth, ...
     — полный список и умолчания в --help; задаёт их trace_gen.GenConfig.
 
-    --keep-raw           Не удалять сырые выгрузки и рабочие файлы проекта
+    --keep-raw            Не удалять сырые выгрузки и рабочие файлы проекта
                           (по умолчанию они чистятся после каждого проекта)
+    --csv                 Сохранить CSV-отчёт о дефектах вместе с HTML-отчётом
     -h, --help            Показать справку
 
 ПРИМЕРЫ:
     python3 scripts/akvs-analyze.py --synthetic
     python3 scripts/akvs-analyze.py --project my-project --trace trace.log
+    python3 scripts/akvs-analyze.py --project my-project --trace trace.log --csv
     python3 scripts/akvs-analyze.py --synthetic --project a --project b --keep-raw
     python3 scripts/akvs-analyze.py --synthetic --seed random --max-depth 16
     python3 scripts/akvs-analyze.py --synthetic --server 10.0.0.5 --port 11000
@@ -508,6 +511,7 @@ def akvs_download_server_log(cfg, project, stage, log):
         'trace': ['p', 's'],
         'dynamic': ['p', 'd'],
         'report': ['p', 's', 'd'],
+        'csv': ['p', 's', 'd'],
         'done': ['p', 's', 'd'],   # успешный прогон — полный набор для контроля
     }
     wt = types_by_stage.get(stage, ['p'])
@@ -683,6 +687,22 @@ def process_project(project, cfg, keep_raw, leftovers):
         else:
             log.error("metrics.json не найден в выгрузке — в отчёте не будет data/metrics.json")
 
+        if cfg.get('export_csv'):
+            stage = "csv"
+            csv_out = os.path.join(downloads, "csv")
+            cmd = [cfg['java'], '-jar', cfg['jar'], 'download', 'results'] \
+                + auth_args(cfg) + ['-n', project, '-o', csv_out, '-sd', 'csv']
+            if not run_cmd(cmd, BASE_DIR, log, "download results (csv)"):
+                raise StageError(stage, "не удалось скачать CSV-отчёт о дефектах")
+
+            csv_files = [os.path.join(dirpath, name)
+                         for dirpath, _, filenames in os.walk(csv_out)
+                         for name in filenames if name.lower().endswith(".csv")]
+            if len(csv_files) != 1:
+                raise StageError(stage, "ожидался один CSV-отчёт, найдено: {}".format(len(csv_files)))
+            shutil.copy2(csv_files[0], os.path.join(dyn_dir, "defects.csv"))
+            log.info("CSV-отчёт о дефектах добавлен: defects.csv")
+
         # ---------- 5. Итоговый отчёт -> results/PROJ/akvs + summary ----------
         # На успешном прогоне обе папки проекта перезатираются (fresh_copytree).
         result_dir = os.path.join(RESULTS_DIR, project, "akvs")
@@ -843,6 +863,8 @@ def main():
                              'Нужен ровно один из --trace / --synthetic.')
     GenConfig.add_arguments(parser, seed=SEED)
     parser.add_argument('--keep-raw', action='store_true',       help='Не удалять сырые выгрузки/рабочие файлы')
+    parser.add_argument('--csv', action='store_true',
+                        help='Сохранить defects.csv рядом с HTML-отчётом')
     parser.add_argument('--no-lang-filter', action='store_true',
                         help='Паковать ВСЕ файлы (иначе только расширения языков АК-ВС)')
     parser.add_argument('--force', action='store_true',
@@ -857,6 +879,7 @@ def main():
         'lang_filter': not args.no_lang_filter,
         'trace_file': args.trace,
         'gen': GenConfig.from_args(args),
+        'export_csv': args.csv,
     }
 
     # Источник трассы — явно: забытый --trace на реальном изделии иначе
