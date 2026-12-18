@@ -1,18 +1,50 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-usage() { echo 'Usage: svace-merge-projects.sh --projects DIR [DIR ...] --output DIR'; }
+usage() {
+  cat <<'HELP'
+Usage: bash scripts/svace-merge-projects.sh [--name NAME] [--help]
+
+Merge Svace build objects from all projects located directly under
+  analyze-tools/svace-projects/<project>/.svace-dir
+into a new project:
+  analyze-tools/omniproject/.svace-dir
+
+Options:
+  --name NAME   Set output directory name instead of omniproject.
+  -h, --help    Show this help and exit.
+
+Examples:
+  bash scripts/svace-merge-projects.sh
+  bash scripts/svace-merge-projects.sh --name DL-UCC-Linux
+
+Requirements: Bash, Svace in PATH, at least two input projects.
+All unique build IDs are exported, imported and merged.
+Source projects are preserved. Existing output is never overwritten.
+Temporary exports are retained beside the output directory.
+The output contains merge.log, imported-builds.tsv and final-build-id.txt.
+Analysis is not started automatically.
+HELP
+}
 die() { echo "ERROR: $*" >&2; exit 1; }
-projects=(); output=''
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+name=omniproject
 while (($#)); do
   case "$1" in
-    --projects) shift; while (($#)) && [[ $1 != --* ]]; do projects+=("$1"); shift; done ;;
-    --output) (($# >= 2)) || die 'Missing output'; output=$2; shift 2 ;;
+    --name) (($# >= 2)) || die 'Missing name'; name=$2; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
 done
-((${#projects[@]} >= 2)) || die 'Specify at least two projects'
-[[ -n $output ]] || die 'Specify --output'
+[[ $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die 'Invalid project name'
+input="$repo_root/svace-projects"
+[[ -d $input ]] || die "Input directory missing: $input"
+shopt -s nullglob
+projects=()
+for dir in "$input"/*/.svace-dir; do
+  [[ -d $dir ]] && projects+=("$dir")
+done
+((${#projects[@]} >= 2)) || die "At least two projects required in $input"
+output="$repo_root/$name"
 command -v svace >/dev/null || die 'svace not found in PATH'
 output=$(realpath -m -- "$output")
 [[ ! -e $output && ! -L $output ]] || die 'Output already exists'
